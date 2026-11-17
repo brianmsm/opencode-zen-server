@@ -1058,3 +1058,53 @@ def test_timestamp_tolerance_keeps_identity_and_integer_metadata_checks(worker, 
         assert response.status_code == 502
         assert response.json()["error"]
         assert "[DONE]" not in response.text
+
+
+def test_reasoning_alias_maps_to_native_history_field():
+    from zen_free_proxy.chat import NativeError, _messages
+
+    mapped = _messages([{"role": "assistant", "content": "done", "reasoning": "omp echo"}])
+    assert mapped[0]["reasoning_content"] == "omp echo"
+    # reasoning_content wins over reasoning when both are present.
+    both = _messages(
+        [{"role": "assistant", "content": "done", "reasoning": "ignored", "reasoning_content": "kept"}]
+    )
+    assert both[0]["reasoning_content"] == "kept"
+    # Empty or non-string values keep the existing strictness.
+    assert "reasoning_content" not in _messages(
+        [{"role": "assistant", "content": "done", "reasoning": ""}]
+    )[0]
+    with pytest.raises(NativeError) as wrong_type:
+        _messages([{"role": "assistant", "content": "done", "reasoning": 5}])
+    assert wrong_type.value.status == 400
+
+
+def test_deprecated_upstream_error_evicts_the_model():
+    import types
+
+    from zen_free_proxy.catalog import Catalog
+    from zen_free_proxy.chat import ChatTurn
+
+    def fixture_row():
+        return {
+            "providerID": "opencode",
+            "id": "minimax-m3.1-flash-free",
+            "enabled": True,
+            "type": "chat",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "cost": [{"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}],
+        }
+
+    catalog = Catalog()
+    catalog.apply([fixture_row()])
+    turn = ChatTurn(
+        types.SimpleNamespace(client=types.SimpleNamespace(catalog=catalog)),
+        {"model": "minimax-m3.1-flash-free"},
+        SCOPE_A,
+    )
+    turn._evict_if_deprecated(410, {"type": "ModelDeprecated"})
+    assert catalog.get("minimax-m3.1-flash-free") is None
+    assert catalog.is_blocked("minimax-m3.1-flash-free")
+    catalog.apply([fixture_row()])
+    turn._evict_if_deprecated(400, {"type": "invalid_request_error"})
+    assert catalog.get("minimax-m3.1-flash-free") is not None

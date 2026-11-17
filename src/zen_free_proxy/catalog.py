@@ -149,6 +149,11 @@ class Catalog:
     def is_paid(self, model_id: object) -> bool:
         return isinstance(model_id, str) and model_id in self._priced
 
+    def evict(self, model_id: object) -> None:
+        """Drop a model the upstream no longer serves (e.g. deprecated between refreshes)."""
+        if isinstance(model_id, str):
+            self._entries.pop(model_id, None)
+
     def is_blocked(self, model_id: object) -> bool:
         return isinstance(model_id, str) and model_id in self._upstream and model_id not in self._entries
 

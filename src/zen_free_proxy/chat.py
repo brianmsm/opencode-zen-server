@@ -159,7 +159,9 @@ def _messages(value: Any) -> list[dict]:
             raise _error(400, "Unsupported message role")
         allowed = {"role", "content"}
         if item["role"] == "assistant":
-            allowed |= {"tool_calls", "reasoning_content"}
+            # OMP 18.22 echoes reasoning back as `reasoning`; the native history
+            # field is `reasoning_content` — accept both spellings.
+            allowed |= {"tool_calls", "reasoning_content", "reasoning"}
         if item["role"] == "tool":
             allowed.add("tool_call_id")
         if set(item) - allowed:
@@ -193,11 +195,13 @@ def _messages(value: Any) -> list[dict]:
                 if not isinstance(fn["name"], str) or not isinstance(fn["arguments"], str):
                     raise _error(400, "Invalid function tool call")
                 normalized["tool_calls"].append(copy.deepcopy(call))
-        if "reasoning_content" in item:
-            if not isinstance(item["reasoning_content"], str):
-                raise _error(400, "reasoning_content must be text")
-            if item["reasoning_content"]:
-                normalized["reasoning_content"] = item["reasoning_content"]
+        if "reasoning_content" in item and not isinstance(item["reasoning_content"], str):
+            raise _error(400, "reasoning_content must be text")
+        if "reasoning" in item and not isinstance(item["reasoning"], str):
+            raise _error(400, "reasoning must be text")
+        reasoning = item.get("reasoning_content") or item.get("reasoning") or ""
+        if reasoning:
+            normalized["reasoning_content"] = reasoning
         if item["role"] == "tool":
             if not isinstance(item.get("tool_call_id"), str) or not item["tool_call_id"]:
                 raise _error(400, "Tool results require tool_call_id")
@@ -411,6 +415,12 @@ class ChatTurn:
         self._closed = False
         self._send_task: asyncio.Task | None = None
 
+    def _evict_if_deprecated(self, status: int, error: dict) -> None:
+        # The gateway can deprecate a model between catalog refreshes; stop
+        # offering it once upstream says so explicitly.
+        if status == 410 or error.get("type") == "ModelDeprecated":
+            self.owner.client.catalog.evict(self.body.get("model", ""))
+
     async def events(self) -> AsyncIterator[dict]:
         if self._closed:
             raise _error(502, "Chat turn is closed")
@@ -455,6 +465,7 @@ class ChatTurn:
                     for key, value in public.items():
                         if isinstance(value, str):
                             public[key] = value.replace(self.owner._token, "[redacted]")
+                    self._evict_if_deprecated(response.status_code, error)
                     raise NativeError(
                         response.status_code, {"error": public}, response.headers.get("retry-after")
                     )
@@ -488,6 +499,7 @@ class ChatTurn:
                         error = chunk["error"]
                         if not isinstance(error, dict):
                             raise _error(502, "Chat worker returned an invalid stream error")
+                        self._evict_if_deprecated(502, error)
                         raise NativeError(
                             502,
                             {
