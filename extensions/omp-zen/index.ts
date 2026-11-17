@@ -122,14 +122,19 @@ async function fetchChatModels(): Promise<ModelRow[]> {
 		.map(entry => {
 			const caps = entry.capabilities;
 			const modalities = Array.isArray(entry.modalities) ? entry.modalities : undefined;
-			const input = (modalities ?? (Array.isArray(caps?.input) ? caps.input : ["text"])).map(String);
+			const capsInput = Array.isArray(caps?.input) ? caps.input.map(String) : [];
+			const source: string[] = modalities ?? capsInput;
+			// OMP drops rows with unsupported input modalities; the Bun chat worker
+			// itself only handles text and inline images.
+			const input: string[] = source.filter(m => m === "text" || m === "image");
+			if (!input.includes("text")) input.unshift("text");
 			const output = Array.isArray(caps?.output) ? caps.output.map(String) : [];
 			return {
 				id: entry.id,
 				name: entry.name ?? entry.id,
 				api: "openai-completions",
 				reasoning: output.some(v => /reason/i.test(v)),
-				input: input.length ? input : ["text"],
+				input,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: entry.limit?.context ?? 131_072,
 				maxTokens: entry.limit?.output ?? 8192,
