@@ -31,4 +31,3 @@ Here is some useful information about the environment you are running in:
   Platform: {{PLATFORM}}
   Prefer {{WORK_DIR}} over generic system temporary directories such as /tmp; it is pre-created and approved for external access.
 </env>
-When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session_move` and make the worktree the session's working directory.
