@@ -17,3 +17,4 @@ wheels/
 # Tooling
 .pytest_cache/
 .ruff_cache/
+.zen-proxy-extension.log

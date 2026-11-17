@@ -179,6 +179,17 @@ retry:
 
 The chat base ends in `/v1`; `typesafe` appends `/v1/systemone` to the **server root**. Model IDs must be present in the admitted native catalog; examples do not grant access. Keep Jev out of the default conversational role, and do not configure fallback chains to paid providers.
 
+### OMP extension
+
+`extensions/omp-zen/` registers the proxy as a runtime OMP provider (`zen-free/<model id>`) and starts/stops the proxy child itself. Enable it in `~/.omp/agent/config.yml`:
+
+```yaml
+extensions:
+  - /absolute/path/to/opencode-zen-server/extensions/omp-zen
+```
+
+Environment (of the OMP process): `OMP_ZEN_PORT` (8787), `OMP_ZEN_PYTHON`, `OMP_ZEN_OPENCODE`/`OMP_ZEN_BUN` (real compiled executables; the stock PATH `opencode` may fail startup — e.g. native 2.2.2 returned HTTP 503 where the compiled 2.2.5 binary works) and `OMP_ZEN_ARGS` (extra proxy CLI args, split on spaces, e.g. `--keyring --opencode-data-home $HOME/.local/share`). The client key is ephemeral, generated per OMP process and never persisted. One OMP process owns the port; a concurrent second instance reports "port busy" (set `OMP_ZEN_PORT`). Commands: `/zen-status`, `/zen-restart`. Chat models only are registered; decision models (Jev) are excluded from discovery. Offline check: `bun extensions/omp-zen/selfcheck.ts` (starts the real proxy child, no hosted chat).
+
 OMP also uses the judge role for semantic `find` and enabled automatic judgments, not only explicit Eval calls. A semantic search can make several provider requests. Account for this traffic when diagnosing a free-tier limit; prefer literal `grep`/`glob` or LSP while waiting for a reset, and keep the judge fallback chain explicitly empty if paid fallback is unwanted.
 
 Use a compatible OMP build: **18.14 and 18.16 were verified for the native typed protocol/configuration**, not arbitrary Pi/OMP formats or current hosted Jev eligibility. The GLM reasoning settings above preserve original assistant `reasoning_content` on tool-result continuation; do not synthesize placeholders. Supply full preceding history and exact call IDs/results. Generic chat is stateless, not a resumable native session.

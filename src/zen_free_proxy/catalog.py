@@ -68,6 +68,7 @@ class CatalogEntry:
         return {
             "id": self.id,
             "object": "model",
+            "kind": self.kind,
             "created": self.created,
             "owned_by": "opencode",
             **self.meta,

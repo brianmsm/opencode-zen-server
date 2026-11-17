@@ -1,0 +1,8 @@
+{
+  "name": "omp-zen",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OMP extension: launches the OpenCode Zen free-model proxy and registers it as a provider",
+  "pi": { "extensions": ["./index.ts"] },
+  "omp": { "extensions": ["./index.ts"] }
+}
