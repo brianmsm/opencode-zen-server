@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 from collections.abc import Sequence
 from typing import Any
 
@@ -81,6 +82,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="log level (default: info)",
     )
     parser.add_argument("--reload", action="store_true", help="auto-reload on code changes (dev only)")
+    parser.add_argument(
+        "--watch-stdin",
+        dest="watch_stdin",
+        action="store_true",
+        help="exit when stdin reaches EOF (lets a parent that dies, even killed, take this server down)",
+    )
     return parser
 
 
@@ -125,6 +132,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
 
     log = logging.getLogger("zen_free_proxy")
+    if args.watch_stdin:
+        import signal
+        import threading
+
+        def _stdin_watch() -> None:
+            try:
+                while sys.stdin.buffer.read(1):
+                    pass
+            except OSError:
+                pass
+            # EOF or closed stdin: the spawning parent is gone (or being SIGKILLed,
+            # the kernel closes the pipe). Take the server with it.
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=_stdin_watch, daemon=True).start()
     if args.reload:
         # uvicorn re-imports the app in a subprocess under --reload, so an app object
         # cannot carry the overrides across. Pass them through the environment instead.
