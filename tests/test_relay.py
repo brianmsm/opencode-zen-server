@@ -406,7 +406,7 @@ async def test_worker_transport_preserves_payload_and_uses_only_internal_auth(br
     assert sent.headers["authorization"] == f"Bearer {bridge._token}"
     assert sent.headers["x-zen-client-scope"] == SCOPE
     assert "local-test-key" not in str(sent.headers)
-    assert json.loads(sent.content) == _request(request, entry())
+    assert json.loads(sent.content) == {**_request(request, entry()), "_zen_model_name": MODEL}
     assert not bridge._turns
 
 

@@ -8,7 +8,7 @@ import math
 import time
 from typing import Any
 
-from .catalog import Catalog, normalize_model_id
+from .catalog import Catalog, _default_eviction_path, normalize_model_id
 from .config import Settings
 from .native import NativeServer, failure
 
@@ -18,7 +18,9 @@ class OpenCodeClient:
         self.settings = settings
         self._factory = server_factory
         self.server = self.new_server()
-        self.catalog = Catalog(fallback_created=int(time.time()))
+        self.catalog = Catalog(
+            fallback_created=int(time.time()), eviction_path=_default_eviction_path()
+        )
         self._catalog_lock = asyncio.Lock()
         self._fetched_at: float | None = None
 

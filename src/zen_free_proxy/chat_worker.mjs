@@ -13,6 +13,27 @@ const check = (condition, message) => { if (!condition) throw failure(message); 
 const errorPayload = error => ({ error: { message: error.message, type: error.type ?? 'upstream_error', code: error.code ?? 'upstream_transport_error' } });
 const safeMessage = value => typeof value === 'string' ? value.slice(0, 400).replace(/Bearer\s+\S+|sk-[A-Za-z0-9_-]+|[A-Za-z0-9_/-]{48,}/g, '[redacted]') : 'Upstream rejected the request';
 
+function resolvePreamble(body, preamble) {
+	// The captured 2.2.5 preamble names a model, a date and paths from the
+	// session it was captured from; substitute the ones this request owns.
+	const model = typeof body.model === 'string' ? body.model : '';
+	const rawName = typeof body._zen_model_name === 'string' ? body._zen_model_name : model;
+	const name = rawName.replace(/[\r\n{}]+/g, ' ').trim().slice(0, 80) || model;
+	const now = new Date();
+	const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+	const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+	const date = `${DAYS[now.getUTCDay()]} ${MONTHS[now.getUTCMonth()]} ${String(now.getUTCDate()).padStart(2, '0')} ${now.getUTCFullYear()}`;
+	const work = process.cwd();
+	const text = preamble
+		.replace(/\{\{MODEL_NAME\}\}/g, name)
+		.replace(/\{\{MODEL_ID\}\}/g, model)
+		.replace(/\{\{DATE\}\}/g, date)
+		.replace(/\{\{WORK_DIR\}\}/g, work)
+		.replace(/\{\{PLATFORM\}\}/g, process.platform);
+	check(!text.includes('{{'), 'Unresolved preamble placeholder');
+	return text;
+}
+
 function namespace(body, nativeTools, preamble) {
   const reserved = new Set(nativeTools.map(tool => tool.function.name));
   const alias = name => reserved.has(name) || /terminal/i.test(name) || name.startsWith(PREFIX) ? PREFIX + hash(name).slice(0, 40) : name;
@@ -44,16 +65,18 @@ function namespace(body, nativeTools, preamble) {
   }
   let guidance = '';
   if (mappings.size) guidance = '\n\nCaller tool name mapping: ' + JSON.stringify(Object.fromEntries(mappings)) + '. Use each declared alias with its unchanged caller schema, including references to the original name in caller instructions. Native compatibility definitions are not caller tools.';
+  const preambleText = resolvePreamble(body, preamble);
   const at = payload.messages.findIndex(message => message.role === 'system');
-  if (at < 0) payload.messages.unshift({ role: 'system', content: preamble + guidance });
+  if (at < 0) payload.messages.unshift({ role: 'system', content: preambleText + guidance });
   else {
     const original = payload.messages[at].content;
     const text = typeof original === 'string' ? original : original.map(part => part.text).join('\n\n');
-    payload.messages[at].content = preamble + '\n\n' + text + guidance;
+    payload.messages[at].content = preambleText + '\n\n' + text + guidance;
   }
   payload.tools = [...nativeTools, ...(payload.tools ?? [])];
   payload.stream = true;
   payload.stream_options = { ...payload.stream_options, include_usage: true };
+  delete payload._zen_model_name; // private python->worker channel, never sent upstream
   // shortcut: framing is pinned to captured OpenCode 2.2.5; recapture before changing UA or definitions.
   return { payload, offered, choice: body.tool_choice ?? 'auto', named, parallel: body.parallel_tool_calls !== false };
 }

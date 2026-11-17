@@ -627,6 +627,7 @@ class BunChatBridge:
             raise _error(400, "Unsupported or unidentified native chat API family")
         normalized = _request(body, entry)
         normalized["model"] = entry.id
+        normalized["_zen_model_name"] = entry.meta.get("name", entry.id)  # private framing channel
         await self.start()
         if self._closed:
             raise _error(503, "Chat bridge is closed")

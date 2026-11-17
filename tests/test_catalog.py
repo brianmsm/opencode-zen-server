@@ -124,3 +124,27 @@ def test_conditional_prices_do_not_authorize_an_unknown_base_price():
     tier = {**model()["cost"][0], "tier": {"type": "context", "size": 100}}
     catalog.apply([model(cost=[tier])])
     assert catalog.ids() == []
+
+
+def test_eviction_persists_across_instances(tmp_path):
+    path = tmp_path / "evicted-models.json"
+    catalog = Catalog(eviction_path=path)
+    catalog.apply([model("minimax-m3.1-flash-free")])
+    catalog.evict("minimax-m3.1-flash-free")
+    assert path.exists()
+    fresh = Catalog(eviction_path=path)
+    fresh.apply([model("minimax-m3.1-flash-free"), model("beam-free")])
+    assert fresh.get("minimax-m3.1-flash-free") is None
+    assert fresh.is_blocked("minimax-m3.1-flash-free")
+    assert fresh.get("beam-free") is not None
+
+
+def test_eviction_tolerates_missing_or_corrupt_state(tmp_path):
+    path = tmp_path / "broken.json"
+    path.write_text("not json")
+    catalog = Catalog(eviction_path=path)
+    catalog.apply([model()])
+    assert catalog.get("free") is not None
+    catalog.evict("free")
+    assert catalog.get("free") is None
+    assert catalog.is_blocked("free")

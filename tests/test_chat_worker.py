@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -1060,6 +1061,22 @@ def test_timestamp_tolerance_keeps_identity_and_integer_metadata_checks(worker, 
         assert "[DONE]" not in response.text
 
 
+def test_framing_preamble_resolves_per_request(worker):
+    def upstream(handler, incoming):
+        reply(handler, sse(chunk({"content": "ok"}), chunk(finish="stop")))
+
+    with worker(upstream) as (client, captures):
+        request = body()
+        request["_zen_model_name"] = "Beam Free"
+        assert client.post("/chat", json=request).status_code == 200
+        system = captures[0][0]["messages"][0]["content"]
+        assert "Name: Beam Free" in system
+        assert "Model ID: fixture-free" in system
+        assert "_zen_model_name" not in json.dumps(captures[0][0])
+        assert re.search(r"Today's date: [A-Z][a-z]{2} [A-Z][a-z]{2} \d{2} \d{4}", system)
+        assert "{{" not in system
+
+
 def test_reasoning_alias_maps_to_native_history_field():
     from zen_free_proxy.chat import NativeError, _messages
 
@@ -1105,6 +1122,13 @@ def test_deprecated_upstream_error_evicts_the_model():
     turn._evict_if_deprecated(410, {"type": "ModelDeprecated"})
     assert catalog.get("minimax-m3.1-flash-free") is None
     assert catalog.is_blocked("minimax-m3.1-flash-free")
-    catalog.apply([fixture_row()])
+    # A non-deprecation failure must not evict anything.
+    fresh = Catalog()
+    fresh.apply([fixture_row()])
+    turn = ChatTurn(
+        types.SimpleNamespace(client=types.SimpleNamespace(catalog=fresh)),
+        {"model": "minimax-m3.1-flash-free"},
+        SCOPE_A,
+    )
     turn._evict_if_deprecated(400, {"type": "invalid_request_error"})
-    assert catalog.get("minimax-m3.1-flash-free") is not None
+    assert fresh.get("minimax-m3.1-flash-free") is not None

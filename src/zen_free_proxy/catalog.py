@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -51,6 +54,11 @@ def _paid(cost: Any) -> bool:
     return (type(cost) is int or (type(cost) is float and math.isfinite(cost))) and cost > 0
 
 
+def _default_eviction_path() -> Path:
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "zen-free-proxy" / "evicted-models.json"
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogEntry:
     id: str
@@ -76,9 +84,35 @@ class CatalogEntry:
 
 
 class Catalog:
-    def __init__(self, fallback_created: int = 0) -> None:
+    def __init__(self, fallback_created: int = 0, eviction_path: Path | None = None) -> None:
         self._created = fallback_created
+        self._eviction_path = eviction_path
+        self._evicted = self._load_evictions()
         self.clear()
+
+    def _load_evictions(self) -> frozenset[str]:
+        if self._eviction_path is None:
+            return frozenset()
+        try:
+            data = json.loads(self._eviction_path.read_text())
+        except (OSError, ValueError):
+            return frozenset()
+        if not isinstance(data, dict) or not isinstance(data.get("evicted"), list):
+            return frozenset()
+        return frozenset(
+            model for model in data["evicted"] if isinstance(model, str) and model
+        )
+
+    def _persist_evictions(self) -> None:
+        if self._eviction_path is None:
+            return
+        try:
+            self._eviction_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._eviction_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"evicted": sorted(self._evicted)}))
+            tmp.replace(self._eviction_path)
+        except OSError:
+            pass  # best-effort persistence; the in-memory eviction still holds
 
     def clear(self) -> None:
         self._entries: dict[str, CatalogEntry] = {}
@@ -101,6 +135,8 @@ class Catalog:
             seen.add(model_id)
             if _paid(model.get("cost")):
                 self._priced.add(model_id)
+            if model_id in self._evicted:
+                continue  # upstream deprecated it between refreshes; stays out until manually cleared
             if (
                 model.get("enabled") is not True
                 or model.get("type") not in ("chat", "decision")
@@ -151,8 +187,11 @@ class Catalog:
 
     def evict(self, model_id: object) -> None:
         """Drop a model the upstream no longer serves (e.g. deprecated between refreshes)."""
-        if isinstance(model_id, str):
+        if isinstance(model_id, str) and model_id:
             self._entries.pop(model_id, None)
+            if model_id not in self._evicted:
+                self._evicted = self._evicted | {model_id}
+                self._persist_evictions()
 
     def is_blocked(self, model_id: object) -> bool:
         return isinstance(model_id, str) and model_id in self._upstream and model_id not in self._entries
