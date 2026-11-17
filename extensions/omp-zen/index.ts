@@ -19,8 +19,8 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, openSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const PORT = Number(process.env.OMP_ZEN_PORT ?? 8787) || 8787;
@@ -96,11 +96,53 @@ function proxyArgs(): [string, string[]] {
 	];
 }
 
-// Shared across sessions (child sessions rebind fresh APIs over these module vars).
-let clientKey = "";
+// Shared across sessions AND omp processes: the key lives in a per-user runtime
+// file so every omp authenticates against the single proxy that owns the port.
+const KEY_FILE = join(process.env.XDG_RUNTIME_DIR ?? "/tmp", "omp-zen", `${PORT}.key`);
+
+function loadSharedKey(): string {
+	const valid = (value: string) => /^zen_[0-9a-f]{48}$/.test(value.trim()) && value.trim();
+	try {
+		const existing = valid(readFileSync(KEY_FILE, "utf8"));
+		if (existing) return existing;
+	} catch {
+		// not created yet
+	}
+	const key = "zen_" + randomBytes(24).toString("hex");
+	try {
+		mkdirSync(dirname(KEY_FILE), { recursive: true, mode: 0o700 });
+		const fd = openSync(KEY_FILE, "wx", 0o600); // atomic create; loser re-reads
+		writeSync(fd, key);
+		closeSync(fd);
+		return key;
+	} catch {
+		try {
+			const raced = valid(readFileSync(KEY_FILE, "utf8"));
+			if (raced) return raced;
+		} catch {
+			// fall back to our own key; adoption probe will fail loudly
+		}
+	}
+	return key;
+}
+
+let clientKey = loadSharedKey();
 let child: ChildProcess | null = null;
+let adopted = false;
 let lastError = "";
 let starting: Promise<boolean> | null = null;
+
+async function healthy(): Promise<boolean> {
+	try {
+		const res = await fetch(`http://127.0.0.1:${PORT}/healthz`, {
+			headers: { authorization: `Bearer ${clientKey}` },
+			signal: AbortSignal.timeout(2000),
+		});
+		return res.ok;
+	} catch {
+		return false;
+	}
+}
 
 const terminate = (signal: "SIGTERM" | "SIGKILL") => {
 	if (!child || child.exitCode !== null) return;
@@ -118,10 +160,19 @@ const killGroup = () => {
 };
 process.on("exit", killGroup);
 
-function startProxy(): Promise<boolean> {
-	if (child && child.exitCode === null) return Promise.resolve(true);
+async function startProxy(): Promise<boolean> {
+	// An adopted proxy may have died with its original parent: re-verify.
+	if (adopted) {
+		if (await healthy()) return true;
+		adopted = false;
+	}
+	if (child && child.exitCode === null) return true;
 	lastError = "";
-	if (!clientKey) clientKey = "zen_" + randomBytes(24).toString("hex");
+	if (await healthy()) {
+		// Another omp process already runs the proxy with our shared key.
+		adopted = true;
+		return true;
+	}
 	child = spawn(...proxyArgs(), {
 		cwd: REPO_ROOT,
 		// stdin pipe + --watch-stdin: when omp dies (even SIGKILLed), the pipe
@@ -134,22 +185,15 @@ function startProxy(): Promise<boolean> {
 		const deadline = Date.now() + 20_000;
 		while (Date.now() < deadline) {
 			if (child && child.exitCode !== null) {
+				// A concurrent spawner may have won the bind: adopt if it serves us.
+				if (await healthy()) {
+					adopted = true;
+					return true;
+				}
 				lastError = `proxy exited with code ${child.exitCode} (see ${LOG})`;
 				return false;
 			}
-			try {
-				const res = await fetch(`http://127.0.0.1:${PORT}/healthz`, {
-					headers: { authorization: `Bearer ${clientKey}` },
-					signal: AbortSignal.timeout(2000),
-				});
-				if (res.ok) return true;
-				if (res.status === 401 || res.status === 403) {
-					lastError = `port ${PORT} is owned by another zen-free-proxy with a different key; set OMP_ZEN_PORT`;
-					return false;
-				}
-			} catch {
-				// not up yet
-			}
+			if (await healthy()) return true;
 			const { promise, resolve } = Promise.withResolvers<void>();
 			setTimeout(resolve, 300);
 			await promise;
@@ -230,10 +274,6 @@ function statusText(): string {
 }
 
 export default function zenExtension(pi: ExtensionAPI) {
-	// Ephemeral client key, generated once per omp process and handed to the child.
-	// Never stored, never logged: a restart generates a fresh one.
-	if (!clientKey) clientKey = "zen_" + randomBytes(24).toString("hex");
-
 	pi.setLabel("OpenCode Zen free models");
 	pi.registerProvider("zen-free", {
 		baseUrl: BASE_URL,
@@ -241,6 +281,12 @@ export default function zenExtension(pi: ExtensionAPI) {
 		api: "openai-completions",
 		fetchDynamicModels: async () => ensureAndList(),
 		models: [], // filled at runtime by fetchDynamicModels; catalog is authoritative
+	});
+
+	// A model can be selected without discovery running (e.g. --model flag):
+	// make sure the proxy is up before the first real request.
+	pi.on("session_start", async () => {
+		await ensureAndList();
 	});
 
 	pi.registerCommand("zen-status", {
@@ -261,6 +307,7 @@ export default function zenExtension(pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			killGroup();
 			child = null;
+			adopted = false;
 			starting = null;
 			const ok = await startProxy();
 			ctx.ui.notify(`zen-free: ${statusText()}`, ok ? "info" : "error");
