@@ -1,324 +1,233 @@
-"""HTTP client for the OpenCode Zen gateway."""
+"""Native OpenCode catalog and typed decisions, never direct gateway requests."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import logging
+import math
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping
 from typing import Any
-from uuid import uuid4
 
-import httpx
-
-from .catalog import Catalog, CatalogSource
-from .models_dev import (
-    MAX_BYTES,
-    MODELS_DEV_URL,
-    OPENCODE_SNAPSHOT_URL,
-    RETRY_FLOOR_SECONDS,
-    parse_models_dev,
-)
-
-log = logging.getLogger("zen_free_proxy.upstream")
-
-RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
-
-#: Zen says its free tier is "only for use from within OpenCode", so upstream
-#: traffic is tagged exactly like the official client tags it. These are the only
-#: Zen-facing headers the app sends (read out of the compiled binary): the client
-#: name, a session id, a per-request id and the user agent, which is
-#: ``opencode/${VERSION}``. Replayed verbatim so a proxied request is
-#: indistinguishable from one made by the app itself.
-OPENCODE_USER_AGENT = "opencode/1.18.23"
-PROXY_USER_AGENT = "zen-free-proxy/0.1"
+from .catalog import Catalog, normalize_model_id
+from .config import Settings
+from .native import NativeServer, failure
 
 
-class ZenError(Exception):
-    """Zen answered with a non-retryable error status."""
-
-    def __init__(self, status: int, payload: Any) -> None:
-        self.status = status
-        self.payload = payload
-        super().__init__(f"zen responded {status}: {payload}")
-
-    @property
-    def message(self) -> str:
-        error = self.payload.get("error") if isinstance(self.payload, dict) else None
-        error = error if isinstance(error, dict) else self.payload
-        if isinstance(error, dict):
-            return str(error.get("message") or error.get("detail") or "")
-        return ""
-
-
-def is_wrong_route(exc: ZenError) -> bool:
-    """True when Zen refused the request because the model lives on another route.
-
-    Zen answers ``Model X is not supported for format openai`` when the route is
-    wrong, which is the one error that says the catalog needs correcting rather
-    than the request.
-    """
-    return "not supported for format" in exc.message.lower()
-
-
-class ZenClient:
-    def __init__(
-        self,
-        base_url: str,
-        api_key: str | None,
-        *,
-        timeout: float = 600.0,
-        connect_timeout: float = 15.0,
-        max_retries: int = 2,
-        transport: httpx.AsyncBaseTransport | None = None,
-        opencode_client: str | None = "cli",
-        models_dev_url: str | None = MODELS_DEV_URL,
-        models_dev_mirror_url: str | None = OPENCODE_SNAPSHOT_URL,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.max_retries = max_retries
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout, connect=connect_timeout),
-            transport=transport,
-            follow_redirects=True,
-        )
+class OpenCodeClient:
+    def __init__(self, settings: Settings, *, server_factory=NativeServer) -> None:
+        self.settings = settings
+        self._factory = server_factory
+        self.server = self.new_server()
         self.catalog = Catalog(fallback_created=int(time.time()))
         self._catalog_lock = asyncio.Lock()
-        self._catalog_fetched_at = 0.0
-        self._catalog_attempted_at = 0.0
-        self._upstream_ids: list[str] = []
-        self._sources: dict[str, CatalogSource] = {}
-        self._meta_lock = asyncio.Lock()
-        self._meta_fetched_at = 0.0
-        self._meta_attempted_at = 0.0
-        self._meta_source = ""
-        self._model_urls = [url for url in (models_dev_url, models_dev_mirror_url) if url]
-        # None disables the impersonation and falls back to a plain proxy UA.
-        self._opencode_client = opencode_client
-        self._session_id = f"ses_{uuid4().hex}"
+        self._fetched_at: float | None = None
+
+    def new_server(self, config=None) -> NativeServer:
+        return self._factory(self.settings, config=config)
+
+    async def start(self) -> None:
+        await self.server.start()
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        self.catalog.clear()
+        self._fetched_at = None
+        await self.server.aclose()
 
-    # ------------------------------------------------------------------ headers
-
-    def headers(self, *, accept: str = "application/json") -> dict[str, str]:
-        # Zen reads an absent key and the literal "public" as anonymous traffic; a
-        # malformed key is a hard 401, so never forward the client's own header.
-        headers = {
-            "authorization": f"Bearer {self.api_key or 'public'}",
-            "content-type": "application/json",
-            "accept": accept,
-        }
-        if self._opencode_client is None:
-            headers["user-agent"] = PROXY_USER_AGENT
-            return headers
-        headers["user-agent"] = OPENCODE_USER_AGENT
-        headers["x-opencode-client"] = self._opencode_client
-        headers["x-opencode-session"] = self._session_id
-        headers["x-opencode-request"] = f"req_{uuid4().hex}"
-        return headers
-
-    def url(self, path: str) -> str:
-        return f"{self.base_url}/{path.lstrip('/')}"
-
-    # ----------------------------------------------------------------- requests
-
-    async def post(
-        self,
-        path: str,
-        body: dict[str, Any],
-        *,
-        stream: bool = False,
-    ) -> httpx.Response:
-        accept = "text/event-stream" if stream else "application/json"
-        request = self.client.build_request(
-            "POST",
-            self.url(path),
-            headers=self.headers(accept=accept),
-            json=body,
-        )
-
-        last: httpx.Response | None = None
-        for attempt in range(self.max_retries + 1):
-            response = await self.client.send(request, stream=stream)
-            if response.status_code not in RETRYABLE_STATUS or attempt == self.max_retries:
-                if response.status_code >= 400:
-                    await response.aread()
-                    raise ZenError(response.status_code, _decode(response))
-                return response
-
-            last = response
-            await response.aclose()
-            delay = _retry_delay(response, attempt)
-            log.warning("zen %s -> %s, retrying in %.2fs", path, response.status_code, delay)
-            await asyncio.sleep(delay)
-
-        raise ZenError(last.status_code if last else 502, None)
-
-    async def get_json(self, path: str) -> Any:
-        request = self.client.build_request("GET", self.url(path), headers=self.headers())
-        response = await self.client.send(request)
-        response.raise_for_status()
-        return response.json()
-
-    @property
-    def client(self) -> httpx.AsyncClient:
-        return self._client
-
-    # ----------------------------------------------------------------- catalog
-
-    def apply_catalog(
-        self,
-        upstream_ids: Iterable[str] | None,
-        sources: Mapping[str, CatalogSource] | None = None,
-    ) -> None:
-        """Rebuild the catalog from Zen's model list plus the models.dev snapshot.
-
-        Split out from :meth:`refresh_catalog` so the two sources can be applied
-        independently and in tests without any I/O.
-        """
-        if upstream_ids is not None:
-            self._upstream_ids = sorted(set(upstream_ids))
-        if sources:
-            # Union, not replace: models.dev retires ids it drops, but Zen can keep
-            # serving them, and a missing entry beats reverting to no sizes.
-            self._sources.update(sources)
-        self.catalog.apply(self._upstream_ids, self._sources)
-
-    async def refresh_catalog(self, ttl: float) -> None:
-        """Re-read Zen's model list and models.dev so new free models appear.
-
-        Nothing here is hardcoded, so this is the only thing that has to run for a
-        newly launched free model to show up. ``ttl`` of 0 primes the catalog once at
-        startup and then leaves it alone. A failure keeps the catalog we already
-        have: Zen dropping a model out of the payload is no reason to stop serving
-        the rest.
-        """
-        if not self._catalog_due(ttl):
+    async def refresh_catalog(self, ttl: float, force: bool = False) -> None:
+        if (
+            not force
+            and self._fetched_at is not None
+            and (ttl == 0 or time.monotonic() - self._fetched_at < ttl)
+        ):
             return
+        # Expired authorization is withdrawn before the network await, including
+        # callers that race the refresh lock.
+        self.catalog.clear()
         async with self._catalog_lock:
-            if not self._catalog_due(ttl):
+            if (
+                not force
+                and self._fetched_at is not None
+                and (ttl == 0 or time.monotonic() - self._fetched_at < ttl)
+            ):
                 return
-            self._catalog_attempted_at = time.time()
-            ids = await self._fetch_upstream_ids()
-            sources = await self._refresh_sources(ttl) if self._sources_due(ttl) else {}
-            if ids is None and not sources:
-                return
-            self.apply_catalog(ids, sources)
-            self._catalog_fetched_at = time.time()
-            log.info(
-                "catalog refreshed: %d free of %d zen models, %d described by %s",
-                len(self.catalog),
-                len(self._upstream_ids),
-                len(sources),
-                self._meta_source or "no catalog source",
+            self._fetched_at = None
+            self.catalog.clear()
+            await self.server.start()
+            models = []
+            for kind in ("chat", "decision"):
+                payload = await self.server.get_json("/api/model", params={"types": kind})
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(data, list) or any(not isinstance(m, dict) for m in data):
+                    raise failure(502, "Native OpenCode returned an invalid model catalog.")
+                models.extend(data)
+            self.catalog.apply(models)
+            self._fetched_at = time.monotonic()
+
+    async def systemone(self, body: dict) -> dict:
+        if not isinstance(body, dict) or set(body) - {"model", "state", "questions"}:
+            raise failure(400, "SystemOne supports only model, state and questions.")
+        model_id = body.get("model")
+        if not isinstance(model_id, str):
+            raise failure(400, "A decision model is required.")
+        questions = _questions(body.get("questions"))
+        if "state" not in body:
+            raise failure(400, "SystemOne state is required.")
+        entry = self.catalog.get(normalize_model_id(model_id))
+        if entry is None or entry.kind != "decision":
+            raise failure(404, "The model is not an available free native decision model.")
+        request = {
+            "model": entry.model_ref,
+            "input": [{"type": "json", "value": body["state"]}],
+            "questions": questions,
+        }
+        payload = await self.server.post_json("/api/experimental/generate/decisions", request)
+        result = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(result, dict) or not isinstance(result.get("answers"), list):
+            raise failure(502, "Native OpenCode returned invalid decision answers.")
+        answers = result["answers"]
+        if len(answers) != len(questions):
+            raise failure(502, "Native OpenCode returned an incomplete decision result.")
+        converted = {}
+        for question, answer in zip(questions, answers, strict=True):
+            converted[question["name"]] = _answer(question, answer)
+        usage = {}
+        tokens = result.get("tokens")
+        if tokens is not None:
+            if not isinstance(tokens, dict):
+                raise failure(502, "Native OpenCode returned invalid decision usage.")
+            for source, target in (("input", "input_tokens"), ("output", "output_tokens")):
+                if source in tokens:
+                    if not _number(tokens[source]) or tokens[source] < 0:
+                        raise failure(502, "Native OpenCode returned invalid decision usage.")
+                    usage[target] = tokens[source]
+        if "cost" in result:
+            if not _number(result["cost"]) or result["cost"] < 0:
+                raise failure(502, "Native OpenCode returned invalid decision cost.")
+            usage["cost"] = result["cost"]
+        return {
+            "model": entry.id,
+            "answers": converted,
+            **({"usage": usage} if usage else {}),
+            **{key: result[key] for key in ("cost", "tokens", "native") if key in result},
+        }
+
+
+def _questions(value: Any) -> list[dict]:
+    if not isinstance(value, dict) or not value:
+        raise failure(400, "questions must be a nonempty object.")
+    result = []
+    for name, question in value.items():
+        if not isinstance(name, str) or not name or not isinstance(question, dict):
+            raise failure(400, "Each question requires a nonempty name and an object.")
+        kind = question.get("type")
+        if kind not in ("bool", "noul", "choice", "score"):
+            raise failure(400, "Unsupported SystemOne question type.")
+        instructions = question.get("instructions")
+        if set(question) - {"type", "instructions", "criteria"} or not isinstance(instructions, (str, dict)):
+            raise failure(
+                400, "Question instructions must be text or an object; unsupported fields are not allowed."
             )
-
-    def _catalog_due(self, ttl: float) -> bool:
-        return self._due(self._catalog_fetched_at, self._catalog_attempted_at, ttl)
-
-    def _sources_due(self, ttl: float) -> bool:
-        return self._due(self._meta_fetched_at, self._meta_attempted_at, ttl)
-
-    @staticmethod
-    def _due(fetched_at: float, attempted_at: float, ttl: float) -> bool:
-        """Prime once, refresh every ``ttl``, and back off after a failure.
-
-        The backoff is what keeps an unreachable gateway or a 5MB payload from
-        turning every inference request into a fetch.
-        """
-        now = time.time()
-        if not attempted_at:
-            return True
-        if not fetched_at:
-            return now - attempted_at >= RETRY_FLOOR_SECONDS  # never primed yet
-        if ttl <= 0:
-            return False  # primed once, then stay put
-        return now - fetched_at >= ttl
-
-    async def _fetch_upstream_ids(self) -> list[str] | None:
         try:
-            payload = await self.get_json("/models")
-        except Exception as exc:
-            log.warning("could not refresh zen model list: %s", exc)
-            return None
-        data = payload.get("data") if isinstance(payload, dict) else None
-        if not isinstance(data, list):
-            # Not a model list. Better to keep serving the catalog we have than to
-            # read "no models" into it and take the proxy offline.
-            log.warning("zen /models did not answer with a model list, keeping the current catalog")
-            return None
-        return [str(item["id"]) for item in data if isinstance(item, dict) and item.get("id")]
-
-    # ---------------------------------------------------------------- metadata
-
-    async def _refresh_sources(self, ttl: float) -> dict[str, CatalogSource]:
-        """Read what models.dev knows: prices, routes, windows.
-
-        Fails soft: the caller keeps whatever catalog it already had, and models
-        without a source still get served off Zen's list and the name heuristics.
-        """
-        if not self._model_urls:
-            return {}
-        async with self._meta_lock:
-            if not self._sources_due(ttl):
-                return {}
-            self._meta_attempted_at = time.time()
-            for url in self._model_urls:
-                try:
-                    payload = await self._fetch_json(url)
-                except Exception as exc:
-                    log.warning("could not read %s: %s", url, exc)
-                    continue
-                sources = parse_models_dev(payload)
-                if sources:
-                    self._meta_source = url
-                    self._meta_fetched_at = time.time()
-                    return sources
-                log.warning("%s carries no opencode provider, trying the next source", url)
-            return {}
-
-    async def _fetch_json(self, url: str) -> Any:
-        request = self.client.build_request(
-            "GET",
-            url,
-            headers={"accept": "application/json", "user-agent": PROXY_USER_AGENT},
-        )
-        response = await self.client.send(request, stream=True)
-        try:
-            response.raise_for_status()
-            chunks: list[bytes] = []
-            size = 0
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > MAX_BYTES:
-                    raise ValueError(f"{url} payload over {MAX_BYTES} bytes")
-                chunks.append(chunk)
-        finally:
-            await response.aclose()
-        return json.loads(b"".join(chunks))
+            text = (
+                instructions if isinstance(instructions, str) else json.dumps(instructions, allow_nan=False)
+            )
+        except (TypeError, ValueError):
+            raise failure(400, "Question instructions must be valid JSON.") from None
+        native = {"name": name, "instructions": text}
+        criteria = question.get("criteria")
+        if kind in ("bool", "noul"):
+            if "criteria" in question:
+                if (
+                    not isinstance(criteria, dict)
+                    or set(criteria) - {"true", "false"}
+                    or any(not isinstance(v, str) for v in criteria.values())
+                ):
+                    raise failure(400, "Predicate criteria may describe true and false with strings.")
+                native["instructions"] += "\n\nPredicate criteria (true/false): " + json.dumps(criteria)
+            native["type"] = "predicate"
+        elif kind == "choice":
+            if (
+                not isinstance(criteria, dict)
+                or not criteria
+                or any(
+                    not isinstance(k, str) or (v is not None and not isinstance(v, str))
+                    for k, v in criteria.items()
+                )
+            ):
+                raise failure(
+                    400, "Choice criteria must be a nonempty object of string or null descriptions."
+                )
+            native.update(
+                type="choice",
+                choices=[
+                    {"value": key, **({"description": desc} if desc is not None else {})}
+                    for key, desc in criteria.items()
+                ],
+            )
+        else:
+            if (
+                not isinstance(criteria, list)
+                or len(criteria) < 2
+                or any(not isinstance(c, str) for c in criteria)
+            ):
+                raise failure(400, "Score criteria must contain at least two string levels.")
+            native.update(type="score", levels=[{"label": label} for label in criteria])
+        result.append(native)
+    return result
 
 
-def _decode(response: httpx.Response) -> Any:
-    try:
-        return response.json()
-    except ValueError:
-        return response.text
+def _number(value: Any, *, probability=False) -> bool:
+    return (type(value) is int or (type(value) is float and math.isfinite(value))) and (
+        not probability or 0 <= value <= 1
+    )
 
 
-def _retry_delay(response: httpx.Response, attempt: int) -> float:
-    retry_after = response.headers.get("retry-after")
-    if retry_after:
-        try:
-            return min(float(retry_after), 30.0)
-        except ValueError:
-            pass
-    return min(0.75 * (2**attempt), 8.0)
-
-
-async def iter_lines(response: httpx.Response) -> AsyncIterator[bytes]:
-    async for chunk in response.aiter_bytes():
-        yield chunk
+def _answer(question: dict, answer: Any) -> dict:
+    invalid = failure(502, "Native OpenCode returned an invalid typed decision answer.")
+    if not isinstance(answer, dict) or answer.get("name") != question["name"]:
+        raise invalid
+    kind = answer.get("type")
+    if kind == "error":
+        if not isinstance(answer.get("reason"), str) or (
+            "message" in answer and not isinstance(answer["message"], str)
+        ):
+            raise invalid
+        return {key: value for key, value in answer.items() if key != "name"}
+    if kind != question["type"]:
+        raise invalid
+    if kind == "predicate":
+        if not _number(answer.get("probability"), probability=True):
+            raise invalid
+        return {"type": "noul", "noul": answer["probability"]}
+    probabilities = answer.get("probabilities")
+    if not isinstance(probabilities, list) or not _number(answer.get("confidence"), probability=True):
+        raise invalid
+    expected = (
+        [c["value"] for c in question["choices"]]
+        if kind == "choice"
+        else list(range(len(question["levels"])))
+    )
+    mapped = {}
+    for item in probabilities:
+        if not isinstance(item, dict) or not _number(item.get("probability"), probability=True):
+            raise invalid
+        value = item.get("value")
+        # Python bool/int equality must never collapse typed values.
+        if not any(type(value) is type(e) and value == e for e in expected) or str(value) in mapped:
+            raise invalid
+        if kind == "score" and item.get("label") != question["levels"][value]["label"]:
+            raise invalid
+        mapped[str(value)] = item["probability"]
+    if len(mapped) != len(expected):
+        raise invalid
+    if kind == "choice":
+        choice = answer.get("choice")
+        if not any(type(choice) is type(e) and choice == e for e in expected):
+            raise invalid
+        value = {"choice": choice}
+    else:
+        score = answer.get("score")
+        if not _number(score) or not 0 <= score <= len(expected) - 1:
+            raise invalid
+        value = {"score": score}
+    return {"type": kind, **value, "probabilities": mapped, "confidence": answer["confidence"]}

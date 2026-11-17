@@ -1,341 +1,253 @@
-# zen-free-proxy
+# zen-free-proxy — hybrid OpenCode bridge
 
-[![PyPI](https://img.shields.io/pypi/v/zen-free-proxy.svg)](https://pypi.org/project/zen-free-proxy/)
-[![Python](https://img.shields.io/pypi/pyversions/zen-free-proxy.svg)](https://pypi.org/project/zen-free-proxy/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CI](https://github.com/nennneko5787/opencode-zen-server/actions/workflows/ci.yml/badge.svg)](https://github.com/nennneko5787/opencode-zen-server/actions/workflows/ci.yml)
+Local OpenAI-compatible bridge for generic chat and native Jev typed decisions. Maintained at [brianmsm/opencode-zen-server](https://github.com/brianmsm/opencode-zen-server); the upstream PyPI package does **not** contain this fork. Install this checkout.
 
-[English](README.md) | [日本語](README-ja.md)
+The compiled **OpenCode SDK server supplies model metadata/prices and Jev** (`/api/experimental/generate/decisions`). A separate **Bun worker sends anonymous generic chat** to the official OpenCode chat endpoint using pinned native 2.2.5 framing. This is client emulation, not a native chat session or an opaque agent delegation. **Jev is not a chat model.** Neither the worker nor proxy executes caller tools. No paid fallback, automatic login, token export, identity rotation or implicit binary download is provided. The proxy/Bun path adds no inference retries; native SDK retry policy is independent.
 
-An OpenAI-compatible reverse proxy in front of the free models on
-[OpenCode Zen](https://opencode.ai/docs/zen).
+## Install and start
 
-- **The client's API key can be anything** — `sk-Whatever`, or none at all. The real
-  upstream key is held only by the proxy.
-- **No model is hardcoded.** Whether a model is free, which upstream route serves it,
-  and how large its window is are all read at startup, so a free model Zen launches
-  tomorrow appears without a code change.
-- `/v1/models` lists only free models. Ask for a paid one and you get a 404 that says why.
-- `/v1/models` also reports **real context windows and output limits** (Zen itself
-  returns ids and nothing else). This prevents the expensive kind of guess: clients that
-  default to 200K — pi-web-ui's "Enrich params", for one — compact a 1M model while it is
-  12% full.
-- Absorbs all three upstream routes (Chat Completions, Responses, System One), so the
-  plain OpenAI SDK, LiteLLM, Ollama, Continue and friends can point straight at it.
-- Streaming (SSE) is relayed byte for byte. Nothing is buffered.
+Requires Python 3.12+, [uv](https://docs.astral.sh/uv/), already installed compiled OpenCode and Bun executables. Pass the **actual ELF, Mach-O or PE binaries**, not shell/npm launchers or mise shims. Set `--opencode-binary /absolute/path/to/real/opencode` and `--bun-binary /absolute/path/to/real/bun` when they are not directly available on PATH.
 
----
-
-## Install
-
-From PyPI:
-
-```bash
-# install, then run
-uv tool install zen-free-proxy
-zen-free-proxy
-
-# or with pip, if you don't use uv
-pip install zen-free-proxy
-zen-free-proxy
+```sh
+uv sync --frozen
 ```
 
-Or run it without installing:
+### Reuse an existing Console OAuth connection (explicit opt-in)
 
-```bash
-uvx zen-free-proxy
+**Security tradeoff for native catalog/Jev calls only:** this shares OpenCode's existing native data store, not just authentication. Native OpenCode itself reads/refreshes OAuth and may write native request/session logs there. The native store uses filesystem permissions (0600), **not GNOME Keyring**. `store:false` does not remove native local history. Generic chat is stateless full-history HTTP through Bun: neither chat history nor native OAuth/account credentials are sent to the native SDK chat/session APIs. This is not a same-UID/root sandbox.
+
+The Console OAuth connection must already exist and be active. With `secret-tool` and an unlocked Secret Service session, store **only the local client key** interactively, then select the data home explicitly:
+
+```sh
+secret-tool store --label='Zen proxy client' application zen-free-proxy credential client
+uv run --frozen zen-free-proxy --keyring \
+  --opencode-binary /absolute/path/to/real/opencode \
+  --opencode-data-home "$HOME/.local/share"
 ```
 
-Working on a checkout instead? `uv sync`, then `uv run zen-free-proxy`.
+The path is the existing absolute **XDG data parent containing `opencode/`**, not the `opencode` application directory itself. Adjust it to your installation. Only `XDG_DATA_HOME` is shared; HOME, config/cache/state and cwd remain private. The proxy neither reads/exports tokens, copies the database, starts a login, nor deletes the shared store on shutdown. This does not install a daemon or modify OMP configuration.
 
-### Configuration file (optional)
+Startup waits for native activation using public `GET /api/integration` list metadata and requires the first OpenCode connection to be active OAuth. Missing, non-OAuth or `needs_auth` connections fail with 503, **without API-key or public fallback**. With this mode, `--keyring` reads only `client`; no `upstream` item is required. Stale account-key environment/`.env` values are ignored before credential validation; explicit CLI `--api-key` is rejected. Local client authentication remains mandatory.
 
-Everything is an environment variable, or a `.env` file (the prefix is `ZEN_PROXY_`,
-except `ZEN_API_KEY`). `.env` is read from the working directory the server starts in:
+### Private API-key mode: GNOME Keyring
 
-```bash
-# .env
-ZEN_API_KEY=sk-...
-ZEN_PROXY_PORT=8787
-ZEN_PROXY_ALLOWED_CLIENT_KEYS=team-a-secret,team-b-secret
+Install `secret-tool` (usually `libsecret` / `libsecret-tools`) and use an unlocked desktop Secret Service session. Store a genuine OpenCode account API key and a **different**, privately generated random local client key at these interactive prompts. Never append keys to commands or pipe them through shell history.
+
+```sh
+secret-tool store --label='Zen proxy upstream' application zen-free-proxy credential upstream
+secret-tool store --label='Zen proxy client' application zen-free-proxy credential client
+uv run --frozen zen-free-proxy --keyring --opencode-binary /absolute/path/to/real/opencode
 ```
 
----
+Without `--opencode-data-home`, labels and attributes are public; secrets go only into the prompts. `--keyring` (or `ZEN_PROXY_USE_KEYRING=1`) makes these **two required items authoritative**, without environment/`.env` credential fallback. Missing, empty, invalid, equal or inaccessible credentials prevent startup. Keys must be single-line printable ASCII without whitespace. The account key goes to native OpenCode as `OPENCODE_API_KEY`; the client key authenticates OMP locally and is not forwarded to the provider.
 
-## Quick start
+Keyring mode cannot be combined with `--api-key` / `--allowed-client-keys`, including when enabled by environment. Development `--reload` passes only the mode and non-secret CLI overrides; each worker repeats the required lookup(s). Keyring protects storage **at rest**, not a compromised desktop, root, or another process running as your UID.
 
-```bash
-zen-free-proxy
+Use a command-backed OMP `apiKey`, not a literal or exported secret:
+
+```yaml
+apiKey: "!secret-tool lookup application zen-free-proxy credential client"
 ```
 
-It listens on `http://0.0.0.0:8787` by default.
+OMP captures its output with a 10-second command timeout and no literal fallback on failure. Do not manually print the lookup result or export it into a login shell. Only public lookup attributes appear in the configuration.
 
-```bash
-curl http://localhost:8787/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer literally-anything" \
-  -d '{"model":"space-bunny-free","messages":[{"role":"user","content":"hello"}]}'
+### Development: environment / `.env`
+
+Keyring is opt-in. For development only:
+
+```sh
+cp .env.example .env
+chmod 600 .env
+# Privately edit the two credential fields before starting.
+uv run --frozen zen-free-proxy --opencode-binary /absolute/path/to/real/opencode
 ```
 
-From the OpenAI SDK:
+Set `ZEN_API_KEY` and a different random `ZEN_PROXY_ALLOWED_CLIENT_KEYS` in the untracked file for private API-key mode. Do not commit keys or put them in prompts, logs or process arguments. Keyring mode does not need a repository `.env` or production secret file; do not create one by default or duplicate Keyring secrets there. Without a selected data home, environment mode permits an absent account key, but native public access is not guaranteed; local client keys are always required. To reuse native OAuth, select the data home instead of supplying an account key.
 
-```python
-from openai import OpenAI
+All endpoints require `Authorization: Bearer <local-client-key>`. The default listener is `http://127.0.0.1:8787`, with no browser CORS grant. Keep it on loopback: sharing requires authenticated TLS, network restrictions and per-user account/resource policies; this is not a multi-tenant gateway.
 
-client = OpenAI(base_url="http://localhost:8787/v1", api_key="whatever")
-print([m.id for m in client.models.list().data])
+## Hybrid isolation and caller-tool handoff
 
-reply = client.chat.completions.create(
-    model="space-bunny-free",
-    messages=[{"role": "user", "content": "hello"}],
-)
-print(reply.choices[0].message.content)
-```
+The managed native metadata/Jev server uses loopback plus a fresh verified Basic Auth password, private temporary HOME/config/cache/state/cwd and (unless explicitly selected) private XDG data. It does not copy a personal profile or OAuth tokens. Project configuration is disabled; system configuration under `/etc/opencode` still applies and must be trusted. Shutdown cleans up owned processes/temporary state, never a shared native data store.
 
----
+The Bun worker uses actual Bun `fetch` to `https://opencode.ai/inference/openai/v1/chat/completions`, without redirects, alternate transports, inference retries or fallback. No native settings, account API key, OAuth store, local client key or private worker token is forwarded upstream. Its private lifecycle seed plus hashed client scope produces stable native-shaped identity, never rotated after errors. A private authenticated Unix socket connects Python to Bun; worker configuration is mode 0600 in a mode 0700 temporary directory. This is isolation from accidental profile use, not an OS sandbox.
 
-## IMPORTANT: what the free tier actually allows
+Chat requests carry full caller history and actual caller function schemas/descriptions. The bundled **2.2.5** preamble and six native tool definitions are framing only: the worker executes none of them. Reserved native names (including caller `read`), terminal-like names and the `omp_caller_` namespace are deterministically aliased; returned names are restored for OMP. History and named choices use the same mapping, including tools no longer declared. An unoffered native/gate call is an explicit error, not a dropped call, fake result or hidden native execution. Only the caller executes its offered tools and returns their original call IDs/results in the next full-history request.
 
-**Measured in 2026-10: every free model needs a key.** Anonymous traffic
-(`Bearer public`) gets `403 FreeTierError` from all of them, `space-bunny-free`
-included.
+No native chat child/session, MCP callback, pending conversation store or private `AGENTS.md` is used. Nonempty historical reasoning, tool arguments and IDs are preserved; empty historical `reasoning_content` is omitted. Cancellation closes the actual request and owned worker resources. Provider retention/training policies still apply. Framing is version-pinned, not an assertion of future SDK compatibility; update the assets and matching user agent together. See `THIRD_PARTY_NOTICES`.
 
-| Model | Anonymous (no key) | With a key |
+## Endpoints and supported subset
+
+| Method | Path | Meaning |
 | --- | --- | --- |
-| `space-bunny-free` | ❌ `403 FreeTierError` | ✅ works |
-| `jev-1.13-free` (on `/v1/systemone`) | ❌ `403 FreeTierError` | ✅ works |
-| `big-pickle`, `mimo-*`, `ling-*`, `nemotron-*`, `longcat-*`, `fledge-*`, `muse-spark-*-contributor-free` | ❌ `403 FreeTierError` | ✅ works |
+| GET | `/` | Service information and admitted model IDs |
+| GET | `/healthz` | Native server availability/version; 503 when unavailable |
+| GET | `/v1/models` | Admitted native models and metadata |
+| GET | `/v1/models/{id}` | One admitted model; otherwise 404 |
+| POST | `/v1/chat/completions` | Bun generic Chat Completions, including caller tools/streaming |
+| POST | `/v1/responses` | **Locally adapted** Responses subset over the same supported chat-family bridge |
+| POST | `/v1/systemone` | Native typed decisions, not assistant text |
 
-`GET /v1/models` is the exception — it answers anonymously, so the catalog keeps itself
-up to date either way.
+Responses is a local adapter for supported Chat Completions models, **not a native Responses backend**. It is not forwarded to a native Responses endpoint and does not enable Responses-native models. Supply full history: stored response IDs/conversations, background generation, `store:true`, automatic truncation, encrypted reasoning, non-function tools and unsupported fields return 400. Chat supports one completion (`n:1`). User images must be inline base64 PNG/JPEG/WEBP/GIF at automatic detail, and the model must advertise image input; remote image URLs are not fetched. Other media and image tool results are unsupported.
 
-```bash
-# in .env (copy .env.example)
-ZEN_API_KEY=sk-...
+`store:false`, function tool choice (`auto`, `none`, `required` or a declared named function), sampling/token controls and JSON Schema are validated at the caller boundary. Unsupported controls return 400 rather than being silently removed. Required/named tool selection must actually be satisfied. Function arguments and requested JSON output are validated locally, including `strict` schemas, with no external schema references. This does not promise provider-constrained generation or provider retention guarantees.
+
+Truncated, malformed or interrupted streams fail rather than fabricate successful `[DONE]`. Errors before the first meaningful output retain their HTTP status and valid supplied `Retry-After`; after output begins they become SSE errors **without success completion**. Bun does not retry inference POSTs or switch models/keys/identities. Disable OMP session retries/fallback when probing limits, but note that **stock OMP 18.16 HTTP transport retries are separate**: `retry.enabled:false` / `maxRetries:0` do not disable them, and its custom transport ignores `x-should-retry`. There is no supported profile knob for its internal `maxHttpAttempts`. A bounded probe must externally stop its owned OMP process after the first completed proxy rejection rather than assume the session settings prevent HTTP replay.
+
+Native Jev `ProviderRequestError` may wrap a provider 429 in HTTP 502. The native adapter preserves a valid declared provider status and can derive `Retry-After` from native `retryAfterMs`; generic Bun chat instead preserves the actual upstream HTTP status/header. Public JSON/SSE contains sanitized message/type/code, not raw provider payloads. Do not log whole `NativeError.payload` objects.
+
+Native SDK internal wire retries are a separate policy and are not instrumented by this proxy. One local typed API invocation must not be reported as one upstream HTTP attempt without wire evidence.
+
+## Model authorization and account context
+
+The **native catalog**, not the worker, a model-name heuristic or external pricing override, is authoritative. Only enabled `providerID: opencode` chat/decision entries with explicit zero `input`, `output`, `cache.read` and `cache.write` in **every price tier** are admitted. Missing prices, new/unknown cost dimensions, duplicate IDs and positive prices are denied. Required refreshes withdraw permissions before I/O and remain closed on failure. There are no unknown-price exceptions.
+
+Catalog visibility and supported request protocols are separate. Both generic chat endpoints require the exact native package `@opencode/ai/providers/openai-compatible`. Responses-native, unknown or unidentified API families return **400 before Bun startup or any chat fetch**, even when listed as enabled and free. Their catalog entries/metadata remain visible; no pricing exception or silent protocol substitution is made. Typed Jev retains its separate native route.
+
+Zero catalog metadata is **not a provider billing or access guarantee**. Native API keys/OAuth are used only for the native catalog/Jev path; Bun chat is anonymous/public and does not inherit account eligibility. Set provider-side spending controls separately. A 401 or 429 does not prove the user's entire allowance is exhausted or that buying a plan fixes it.
+
+OpenCode's [model documentation](https://opencode.ai/v2/docs/console/models/) restricts free-tier chat to OpenCode rather than other clients or proxies. **This emulation is unsupported and may violate upstream client policy or stop working at any time.** Running the native SDK is not permission to proxy free models. Jev is documented separately on typed SystemOne; evaluate its eligibility independently. See also the [official free-tier tracker](https://github.com/anomalyco/opencode/issues/59387).
+
+### Bounded hosted evidence — 2026-11-06
+
+Eight predeclared independent chat-model cases completed **two actual chat HTTP 200 responses, one actual OMP Eval execution, a correlated caller tool result and a verified final marker**, with no Jev call, automatic retry or fallback. Owned-process/runtime cleanup passed. These are integrated hosted results, not synthetic-provider output:
+
+| Model | Maintainer evidence artifact |
+| --- | --- |
+| `big-pickle` | `free-model-matrix-20261106/case-1.json` |
+| `nemotron-3.5-super-vl-free` | `free-model-matrix-20261106/case-7.json` |
+| `beam-free` | `free-model-subset-v2-20261106/case-0.json` |
+| `deepseek-v4.1-flash-free` | `free-model-subset-v2-20261106/case-1.json` |
+| `glm-5.3-flash-free` | `free-model-sse-fixed-20261106/case-1.json` |
+| `nemotron-3.5-lightning-free` | `free-model-sse-fixed-20261106/case-3.json` |
+| `flint-40b-free` | `free-model-sse-final-20261106/case-0.json` |
+| `mimo-v2.6-flash-free` | `free-model-sse-final-20261106/case-1.json` |
+
+These private maintainer artifacts are retained under `~/.local/state/zen-native-probe/`, not distributed with the package. Local tests and controlled exact-entity stream replays additionally cover the corrected SSE variants; they are not substitutes for the hosted results above. Earlier GLM rejection/prototype evidence remains historical, and no causal claim is made that an identity-format correction fixed an upstream limit. Results do not guarantee future availability or every advertised model/control.
+
+- **Caller-read alias:** a separate integrated GLM run completed the actual caller `read` alias and chat continuation, then failed at native Jev with 429 (`integrated-format14-20261106/live-evidence.json`). It did not finish a combined caller-read/Eval/Jev cycle.
+- **Jev remains unavailable in the latest bounded hosted tests.** The final native typed Console-key test with the same seven public identity fields returned **429**, with actual `Retry-After: 65821` seconds (`jev-console-identity-20261106/live-evidence.json`). Default-identity and other bounded credential/transport-context tests also returned 429. The eligibility/quota cause remains unknown; these results do not prove the account credential is wrong, the entire allowance is exhausted, or payment would fix it. Native typed protocol/configuration validation is not current hosted access.
+- **Crouton:** its native API family is Responses, which this product does not implement. A separate, source-derived one-fetch diagnostic at the [documented Responses endpoint](https://opencode.ai/v2/docs/console/api/inference/) returned **403 `RegionError`: “This model is not available in your country”** (`crouton-responses-20261106/live-evidence.json`), with no native inference/tools and complete cleanup. This identifies the current correct-route rejection, not the cause of the earlier wrong-route 403. The product now fails closed locally with 400 for this unsupported family while retaining its free catalog listing.
+- **Pulse:** the observed chat-route 403 remains unexplained. Do not attribute it to Crouton's country restriction or substitute another protocol.
+
+There is **no successful current hosted chat/Eval/Jev coupled cycle** to report. No regional/IP/account/session workaround, paid fallback or opaque native-agent/task cutover is implemented. Normal OMP profiles and keyring contents were unchanged.
+
+## OMP integration
+
+Try a separate profile or temporary HOME / `PI_CODING_AGENT_DIR`, not your normal profile. In `models.yml`, configure **both** ordinary chat and a separate judge provider:
+
+> **Example only:** chat and judge access are independent. The current hosted Jev tests return 429; configuring the judge below does not make it available, and judge-dependent workflows can fail even when chat works. Protocol/configuration verification is not a promise of current provider access. Do not add paid fallback to conceal that failure.
+
+```yaml
+providers:
+  zen-chat:
+    baseUrl: http://127.0.0.1:8787/v1
+    api: openai-completions
+    apiKey: "!secret-tool lookup application zen-free-proxy credential client"
+    models:
+      - id: glm-5.3-flash-free
+        name: OpenCode generic chat
+        reasoning: true
+        compat:
+          reasoningContentField: reasoning_content
+          requiresReasoningContentForToolCalls: true
+          allowsSyntheticReasoningContentForToolCalls: false
+  zen-decisions:
+    baseUrl: http://127.0.0.1:8787
+    api: typesafe
+    apiKey: "!secret-tool lookup application zen-free-proxy credential client"
+    models:
+      - id: jev-1.13-free
+        name: Native Jev decisions
+        kind: judge
 ```
 
-Get a key at <https://opencode.ai/auth>. Once set, upstream requests carry
-`Authorization: Bearer <your key>` and the client's own key is never forwarded.
+In `config.yml`:
 
-Without a key, a request for a free model comes back as a `free_tier_restricted` error
-that names the fix (`set ZEN_API_KEY`) instead of a bare 403.
-
-### The "only from within OpenCode" error, and the headers
-
-Zen answers some free-tier rejections with
-`Error from provider (Console): OpenCode's free tier can only be used from within OpenCode`.
-Disassembling `opencode.exe` (a bun build) shows the app sends exactly four Zen-specific
-headers — that is the complete set of `x-opencode-*`:
-
-```
-x-opencode-client: cli
-x-opencode-session: ses_…
-x-opencode-request: req_…
-User-Agent: opencode/<version>
+```yaml
+modelRoles:
+  default: zen-chat/glm-5.3-flash-free
+  judge: zen-decisions/jev-1.13-free
+retry:
+  enabled: false
+  maxRetries: 0
+  modelFallback: false
+  fallbackChains:
+    default: []
+    judge: []
 ```
 
-The proxy replays them verbatim by default (disable with `ZEN_PROXY_ZEN_CLIENT_HEADERS=0`).
-Within the range actually tested, **adding them does not remove the 403**: user agent only,
-`+client`, `+session +request`, `+project`, and all of `cli` / `desktop` / `web` were tried
-and every combination returned the same 403. On the other hand, a malformed key gives
-`401 Invalid API key` and no key gives `401 Missing API key` on paid models. So **Zen is
-checking the API key, not the headers**, and setting `ZEN_API_KEY` is the fix. The headers
-are kept as insurance in case Zen tightens the check further.
+The chat base ends in `/v1`; `typesafe` appends `/v1/systemone` to the **server root**. Model IDs must be present in the admitted native catalog; examples do not grant access. Keep Jev out of the default conversational role, and do not configure fallback chains to paid providers.
 
----
+OMP also uses the judge role for semantic `find` and enabled automatic judgments, not only explicit Eval calls. A semantic search can make several provider requests. Account for this traffic when diagnosing a free-tier limit; prefer literal `grep`/`glob` or LSP while waiting for a reset, and keep the judge fallback chain explicitly empty if paid fallback is unwanted.
 
-## Endpoints
+Use a compatible OMP build: **18.14 and 18.16 were verified for the native typed protocol/configuration**, not arbitrary Pi/OMP formats or current hosted Jev eligibility. The GLM reasoning settings above preserve original assistant `reasoning_content` on tool-result continuation; do not synthesize placeholders. Supply full preceding history and exact call IDs/results. Generic chat is stateless, not a resumable native session.
 
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/` | Service info and the list of served models |
-| `GET` | `/healthz` | Liveness + upstream reachability (`503` means degraded) |
-| `GET` | `/v1/models` | Free models only, in OpenAI's shape plus window sizes (below) |
-| `GET` | `/v1/models/{id}` | One model. Paid or unknown → 404 with the reason |
-| `POST` | `/v1/chat/completions` | The main one. Streaming and tool calling both work |
-| `POST` | `/v1/responses` | For free models that are native to the Responses API |
-| `POST` | `/v1/systemone` | For `jev-*` (not an OpenAI-shaped API) |
+Empty historical `reasoning_content` is normalized to omission. Nonempty reasoning is preserved, never synthesized.
 
-Provider prefixes are accepted and stripped, so `opencode/space-bunny-free` works.
+Jev `bool`/`noul` answers are probabilities from 0 to 1, not JavaScript booleans, and `score` can be fractional. Use application-appropriate thresholds rather than requiring exact 0/1 endpoints; see [TypeSafe's primitives](https://docs.typesafe.ai/primitives).
 
-### Where the catalog comes from (nothing hardcoded)
+From OMP Eval (OMP 18.14/18.16), `judge` returns a **flat `{questionId: answer}` map**, not assistant text or a nested `answers` wrapper:
 
-Not one model id appears in this repository. At startup, and every
-`ZEN_PROXY_CATALOG_TTL` seconds after that, the proxy reads:
-
-1. **`GET https://opencode.ai/zen/v1/models`** — what Zen is currently serving. A model
-   Zen drops disappears from `/v1/models` on its own, and a model Zen adds appears on its
-   own. This list is the only authority on whether a model may be used at all.
-2. **The `opencode` entry on models.dev** (`https://models.dev/api.json`) — the catalog
-   the official OpenCode client reads, which answers all three remaining questions:
-
-   | Question | Where to look | Why that is the right signal |
-   | --- | --- | --- |
-   | Is it free? | `cost.input == 0` | `custom.opencode` in `packages/core/src/provider/provider.ts` uses the same value to hide paid models from unauthenticated callers |
-   | Which route? | `provider.npm`: `@ai-sdk/openai` is the Responses API; absent (the provider default `@ai-sdk/openai-compatible`) is chat | The same file picks its SDK from `api.npm` |
-   | How big? | `limit.context / input / output`, `modalities`, `reasoning` | The same file's models.dev reader |
-
-   Free is therefore a price, not a name. `big-pickle` is free despite looking paid, and a
-   model with `-free` in its name that costs hundreds of dollars a million tokens is
-   correctly refused — no name table involved.
-3. **The snapshot opencode commits to its own repository** (mirror) —
-   `packages/core/src/models-dev/snapshot.txt`, refreshed daily by
-   `.github/workflows/models-snapshot.yml`. Used when models.dev itself is unreachable
-   (`ZEN_PROXY_MODELS_DEV_MIRROR_URL`). It is the same file: measured on its own, it yields
-   all 14 free models with their window sizes.
-
-If both sources are unreachable the previous catalog keeps being served, and the proxy
-retries on its own schedule (every 15 minutes) rather than on your inference requests. Only
-models no source has heard of fall back to name-based detection (`-free` and friends).
-
-### Route dispatch, and how it fixes itself
-
-Zen serves different free models on different upstream endpoints, and the catalog says
-which is which:
-
-- **Chat Completions native** → relayed as-is.
-- **Responses native** → a request to `/v1/chat/completions` is translated into a Responses
-  request, and the answer (JSON or SSE) is translated back: `system` → `instructions`,
-  `tool_calls` → `function_call`, and SSE `response.output_text.delta` → a
-  `chat.completion.chunk` delta.
-- **System One native** (`jev-*`) → served from `POST /v1/systemone`. models.dev does not
-  carry it at all, so the name is the only signal there is.
-
-A wrong route is not a dead end. When Zen answers
-`Model X is not supported for format openai`, the proxy tries the other OpenAI-compatible
-route once and records the route that worked. It also does that when Zen fails with a 5xx,
-but only when the route was a name-based guess — a 5xx on a route a source named is a real
-failure and is reported as one.
-
-So when Zen moves a model, a source lags behind, or a name guess turns out wrong, the cost
-is that one request goes out twice. No patch required.
-
-### `/v1/models` metadata
-
-Context windows come from the same models.dev fetch as above. There is no table to go
-stale, so a newly launched free model arrives with its window already filled in.
-
-Clients spell this differently, so every size is published under all the names in use:
-
-```jsonc
-{
-  "id": "space-bunny-free",
-  "object": "model",
-  "owned_by": "opencode",
-  "name": "Space Bunny Free",
-  "context_window": 1048576,        // pi-web-ui, vLLM-style clients
-  "context_length": 1048576,        // OpenRouter-style clients
-  "max_context_length": 1048576,
-  "max_input_tokens": 524288,
-  "max_tokens": 524288,             // OpenAI-style clients
-  "max_output_tokens": 524288,
-  "modalities": ["text", "image", "video"],
-  "reasoning": true,
-  "limit": { "context": 1048576, "input": 524288, "output": 524288 }  // models.dev-style
-}
+```js
+const answers = await judge(
+  { operation: "read", modifiesFiles: false },
+  { read_only: { type: "bool", instructions: "Is this operation read-only?" } },
+);
+print(answers.read_only.bool); // typed answer field, not a JavaScript boolean
 ```
 
-If the fetch fails, or a model is missing from models.dev (`jev-*`, for instance), it is
-listed without a window. Set both `ZEN_PROXY_MODELS_DEV_URL` and
-`ZEN_PROXY_MODELS_DEV_MIRROR_URL` to empty to turn that fetch off entirely; the catalog is
-then built from Zen's list plus name detection alone.
-
-`pi-web-ui`'s "Enrich params" pulls from external catalogs (OpenRouter, then models.dev),
-and **Zen's free models are in neither**. What actually works is `/v1/models`, because
-pi-web-ui's `server/model-admin.ts` (`parseOpenAiModel`) reads those fields from the
-response. Note that pi-web-ui **prefers manual values and only enriches blanks**, so delete
-a row you filled in with 200K before fetching it again.
-
----
+OMP maps convenience `bool` to the System One wire type `noul`; `choice` and `score` are also supported. The bridge translates these to native decision question types (`predicate`, `choice`, `score`), preserving typed results. No chat prompt is used to imitate Jev.
 
 ## Settings
 
-Everything is an environment variable, or a `.env` file (prefix `ZEN_PROXY_`, except
-`ZEN_API_KEY`).
+Settings load environment / `.env` with prefix `ZEN_PROXY_`, except `ZEN_API_KEY`. CLI overrides win. Client-key lists accept CSV or JSON arrays.
 
-| Variable | Default | Description |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `ZEN_API_KEY` | *(empty)* | Real key sent upstream. Empty means anonymous (`Bearer public`) |
-| `ZEN_PROXY_HOST` | `0.0.0.0` | Bind address |
-| `ZEN_PROXY_PORT` | `8787` | Port |
-| `ZEN_PROXY_ZEN_BASE_URL` | `https://opencode.ai/zen/v1` | Upstream |
-| `ZEN_PROXY_REQUEST_TIMEOUT` | `600` | Upstream timeout (seconds) |
-| `ZEN_PROXY_CONNECT_TIMEOUT` | `15` | Connect timeout (seconds) |
-| `ZEN_PROXY_MAX_RETRIES` | `2` | Retries for 429/5xx (honouring `Retry-After`) |
-| `ZEN_PROXY_CATALOG_TTL` | `900` | How often to re-read the catalog (model list, routes, windows). `0` fetches once at startup |
-| `ZEN_PROXY_MODELS_DEV_URL` | `https://models.dev/api.json` | Catalog source (free-ness, routes, windows). Empty disables it |
-| `ZEN_PROXY_MODELS_DEV_MIRROR_URL` | opencode's `models-dev/snapshot.txt` | Mirror used when the source above is unavailable. Empty disables it |
-| `ZEN_PROXY_ZEN_CLIENT_HEADERS` | `1` | Replay the official client's `x-opencode-*` headers and User-Agent upstream |
-| `ZEN_PROXY_ALLOWED_CLIENT_KEYS` | *(empty)* | **Empty = anyone gets in.** A comma separated list means only those keys are accepted |
-| `ZEN_PROXY_LOG_LEVEL` | `INFO` | Log level |
+| `ZEN_PROXY_USE_KEYRING` | `0` | Authoritative desktop lookup: both credentials in private mode, client only with a data home |
+| `ZEN_API_KEY` | empty | Genuine native API key in private mode; ignored with a data home |
+| `ZEN_PROXY_ALLOWED_CLIENT_KEYS` | empty | Required local client keys, different from account key |
+| `ZEN_PROXY_OPENCODE_BINARY` | `opencode` | Real compiled executable; use an absolute path |
+| `ZEN_PROXY_BUN_BINARY` | `bun` | Actual Bun executable for anonymous generic chat; `--bun-binary` |
+| `ZEN_PROXY_OPENCODE_DATA_HOME` | unset | Explicit existing absolute XDG data parent containing `opencode/`; reuse active native OAuth and persistent store |
+| `ZEN_PROXY_HOST` | `127.0.0.1` | Proxy listener |
+| `ZEN_PROXY_PORT` | `8787` | Proxy port |
+| `ZEN_PROXY_REQUEST_TIMEOUT` | `600` | Total request deadline including body/stream, seconds |
+| `ZEN_PROXY_CONNECT_TIMEOUT` | `15` | Native/Bun startup and connection timeout, seconds |
+| `ZEN_PROXY_MAX_REQUEST_BYTES` | `8388608` | Request limit (8 MiB); excess 413 |
+| `ZEN_PROXY_MAX_RESPONSE_BYTES` | `33554432` | Buffered/streaming response limit (32 MiB) |
+| `ZEN_PROXY_MAX_CONCURRENT_REQUESTS` | `4` | Proxy active-request admission |
+| `ZEN_PROXY_CATALOG_TTL` | `900` | Catalog refresh interval, seconds |
+| `ZEN_PROXY_LOG_LEVEL` | `INFO` | Logging level |
 
-### Authentication
+Timeouts/limits must be positive; TTL may be zero. Proxy admission exhaustion returns 503. There is no native pending-chat capacity or idle conversation expiration. TTL `0` caches the initial catalog rather than refreshing on ordinary reads; it is not live-price assurance.
 
-The default is **completely open**: the client's `Authorization` header is neither read
-nor validated, and is never forwarded upstream. You do not have to hand anyone a key.
+## Verification
 
-To require authentication later:
-
-```bash
-export ZEN_PROXY_ALLOWED_CLIENT_KEYS="team-a-secret,team-b-secret"
+```sh
+uv run --frozen pytest -q
+uv run --frozen ruff check src tests scripts
+uv run --frozen ruff format --check src tests scripts
 ```
 
-Only requests carrying one of those keys are then accepted.
+For **real compiled OMP + Bun generic chat + compiled OpenCode typed Jev**, with only upstream providers replaced by controlled local fixtures, use Linux user/network namespaces. All three paths below must identify actual installed executables, not launchers; `PATH` must also provide `unshare`, `sh` and `ip`, and `.venv/bin/python` must exist from `uv sync`.
 
-> ⚠️ The default bind is `0.0.0.0` with no authentication. If this is reachable from a LAN
-> or the internet, set `ZEN_PROXY_HOST=127.0.0.1` or configure `ZEN_PROXY_ALLOWED_CLIENT_KEYS`.
-
----
-
-## Development
-
-```bash
-uv run pytest -q          # 119 tests
-uv run ruff check .
-uv run ruff format .
+```sh
+OMP_BIN=/absolute/path/to/real/omp \
+OPENCODE_BIN=/absolute/path/to/real/opencode \
+BUN_BIN=/absolute/path/to/real/bun \
+unshare --user --map-root-user --net \
+  sh -c 'ip link set lo up && exec .venv/bin/python scripts/smoke_omp.py'
 ```
 
-The tests mock the upstream with `httpx.MockTransport` and never touch the network.
+The script requires exactly `lo`, temporary HOME/XDG/agent configuration/cwd and no user credentials/extensions/skills/context. Only actual OMP `read` and `eval` tools are enabled. The synthetic provider requests a caller-read alias and Eval; the **real OMP tools** read a synthetic file and verify fractional typed bool/noul, choice and score results through native Jev. Assertions require exactly **two chat POSTs + one System One POST**, two actual tool results, preserved reasoning and a complete final `OMP_PROXY_SMOKE_OK` line (not exact incidental commentary). A second isolated run returns an actual upstream 429 and observes the **complete public proxy HTTP 429 response** through an ASGI send wrapper. A bounded test controller then terminates only its owned OMP process group before OMP's transport backoff can replay it. Assertions require exactly one provider POST/429, one completed proxy 429, controller cancellation, no second attempt, judge/tool execution or success marker, and cleanup. This proves the test's external first-rejection stop, **not** that stock OMP naturally makes no HTTP retries; no final CLI error/terminal record is required after deliberate cancellation. No response headers or retry hints are invented. Processes and temporary state are cleaned up. This is **not hosted model/account/free-quota proof**; fake provider tool selection is not advertised as real model output. If namespaces are unavailable, use an equivalent loopback-only container, not a disabled check.
 
-Layout:
+## Fork changes
 
-```
-src/zen_free_proxy/
-  config.py     environment variables -> Settings
-  catalog.py    the free-model catalog and the window types (ModelMeta / CatalogSource)
-  models_dev.py reads free-ness, routes and window sizes out of models.dev
-  upstream.py   HTTP client for Zen (retries, catalog refresh, client headers)
-  sse.py        SSE framing
-  bridge.py     Chat Completions <-> Responses API conversion
-  app.py        the FastAPI routes
-```
+- Generic chat clean-cutover to a minimal anonymous Bun transport, pinned native framing and deterministic caller-tool aliases; obsolete native MCP chat implementation removed.
+- Native zero-price catalog authorization and typed Jev preserved, with opaque native credential storage separate from generic chat.
+- Required local authentication, bounded admission/deadlines/bytes, strict stream/error termination, cancellation and caller-owned execution.
+- Local Chat/Responses adaptation and isolated real-binary OMP smoke. No public proxy UI/admin/autoprobes or normal profile/keyring changes.
 
-### Releasing
-
-Publishing to PyPI goes through Trusted Publishing, so there is no API token stored
-anywhere. Push a `v*` tag and CI uploads the release:
-
-```bash
-uv version --bump patch     # 0.1.0 -> 0.1.1 in pyproject.toml
-git commit -am "release 0.1.1" && git push
-git tag v0.1.1 && git push --tags
-```
-
-Only the very first release needed a one-time publisher registration on PyPI, at
-<https://pypi.org/manage/project/zen-free-proxy/settings/publishing>.
-
----
-
-## Disclaimer
-
-- Zen's free models are licensed on a "for a limited time" basis and may be swapped or
-  withdrawn. There is no list to maintain: the catalog is read at startup (see
-  [Where the catalog comes from](#where-the-catalog-comes-from-nothing-hardcoded)), so new
-  models and retired ones are followed automatically.
-- Free-tier limits (rate limits and the like) live on Zen's side and this proxy does not
-  try to work around them. A 429 is passed through with its `Retry-After` header. Which
-  models are free, and whether anonymous traffic is allowed, is Zen's decision too — see
-  above.
-- `muse-spark-*-contributor-free` and some other free models keep your prompts for
-  privacy reasons such as training consent. For anything sensitive, prefer
-  `space-bunny-free` or `longcat-2.5-preview-free` (zero retention).
+No release of this fork has been published to PyPI. Do not publish under the upstream package's name or reuse its Trusted Publishing configuration without an explicit release decision.

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 from functools import lru_cache
+from pathlib import Path
+from typing import Annotated
 
-from pydantic import AliasChoices, Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import AliasChoices, Field, TypeAdapter, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from .models_dev import MODELS_DEV_URL, OPENCODE_SNAPSHOT_URL
+from .keyring import lookup_credential, validate_credential
 
 
 class Settings(BaseSettings):
@@ -14,54 +17,71 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    host: str = "0.0.0.0"
-    port: int = 8787
+    host: str = "127.0.0.1"
+    port: int = Field(default=8787, ge=1, le=65535)
 
-    # Key handed to Zen. Left empty on purpose: Zen treats an absent/"public" key as
-    # anonymous traffic, which is the only tier that works without an account.
-    # AliasChoices keeps the field name usable as a constructor keyword so the CLI can
-    # pass it directly, while the environment variable stays un-prefixed.
-    api_key: str | None = Field(default=None, validation_alias=AliasChoices("api_key", "ZEN_API_KEY"))
+    use_keyring: bool = False
 
-    zen_base_url: str = "https://opencode.ai/zen/v1"
-    request_timeout: float = 600.0
-    connect_timeout: float = 15.0
-    max_retries: int = 2
+    # Keep the upstream account credential separate from local client keys.
+    api_key: str | None = Field(
+        default=None, validation_alias=AliasChoices("api_key", "ZEN_API_KEY"), repr=False
+    )
 
-    # Open by design: any Authorization header value is accepted and ignored.
-    # Set this to a comma separated list to turn client side auth on.
-    allowed_client_keys: list[str] = Field(default_factory=list)
+    opencode_binary: str = "opencode"
+    bun_binary: str = "bun"
+    opencode_data_home: Path | None = None
+    request_timeout: float = Field(default=600.0, gt=0, allow_inf_nan=False)
+    connect_timeout: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+    max_request_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+    max_response_bytes: int = Field(default=32 * 1024 * 1024, gt=0)
+    max_concurrent_requests: int = Field(default=4, gt=0)
 
-    # Tag upstream traffic with the headers the official OpenCode client sends
-    # (x-opencode-client / -session / -request and its user agent). Zen gates its
-    # free tier on "coming from OpenCode", so this keeps a proxied request
-    # looking like the app. Measured: it does not lift the anonymous tier on its
-    # own — ZEN_API_KEY is what does — but it costs nothing and keeps the
-    # fingerprint stable if Zen tightens the check further.
-    zen_client_headers: bool = True
-
-    # Refresh window for the catalog. 0 primes it once at startup and then leaves it
-    # alone; the free model list, which routes serve which model, and the context
-    # windows are all re-read on this schedule.
-    catalog_ttl: float = 900.0
-
-    # Where the catalog comes from. Zen's /models lists ids and nothing else, and
-    # models.dev is the catalog opencode itself reads: it is what says whether a
-    # model is free (cost 0), which Zen route serves it (the AI SDK package it is
-    # reached through) and how large its window is. Hard-coding any of that goes
-    # stale every time Zen launches a model.
-    models_dev_url: str | None = MODELS_DEV_URL
-
-    # Second copy of the same file, committed to opencode's own repository and
-    # refreshed daily, used only when the first source is unreachable.
-    models_dev_mirror_url: str | None = OPENCODE_SNAPSHOT_URL
+    allowed_client_keys: Annotated[list[str], NoDecode] = Field(default_factory=list, repr=False)
+    catalog_ttl: float = Field(default=900.0, ge=0, allow_inf_nan=False)
 
     log_level: str = "INFO"
 
-    def catalog_sources(self) -> list[str]:
-        return [url for url in (self.models_dev_url, self.models_dev_mirror_url) if url]
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_unused_credentials(cls, values: dict) -> dict:
+        values = dict(values)
+        data_home = values.get("opencode_data_home")
+        native_oauth = data_home is not None and (not isinstance(data_home, str) or bool(data_home.strip()))
+        use_keyring = TypeAdapter(bool).validate_python(values.get("use_keyring", False))
+        if native_oauth or use_keyring:
+            values.pop("ZEN_API_KEY", None)
+            values["api_key"] = None
+        if use_keyring:
+            values["allowed_client_keys"] = []
+        return values
+
+    @model_validator(mode="after")
+    def _resolve_credentials(self) -> Settings:
+        if self.use_keyring:
+            self.api_key = lookup_credential("upstream") if self.opencode_data_home is None else None
+            client = lookup_credential("client")
+            self.allowed_client_keys = [client]
+        else:
+            if self.api_key is not None:
+                validate_credential(self.api_key)
+            for key in self.allowed_client_keys:
+                validate_credential(key)
+        if self.api_key is not None and self.api_key in self.allowed_client_keys:
+            raise ValueError("Account and client credentials must be different")
+        return self
+
+    @field_validator("opencode_data_home", mode="before")
+    @classmethod
+    def _validate_data_home(cls, value: object) -> Path | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        path = Path(value).expanduser()
+        if not path.is_absolute() or not path.is_dir() or not (path / "opencode").is_dir():
+            raise ValueError("OpenCode data home must be an absolute existing directory containing opencode/")
+        return path
 
     @field_validator("api_key", mode="before")
     @classmethod
@@ -72,21 +92,16 @@ class Settings(BaseSettings):
 
     @field_validator("allowed_client_keys", mode="before")
     @classmethod
-    def _split_keys(cls, value: object) -> object:
+    def _parse_list(cls, value: object) -> object:
         if isinstance(value, str):
-            return [part.strip() for part in value.split(",") if part.strip()]
+            value = json.loads(value) if value.lstrip().startswith("[") else value.split(",")
+        if isinstance(value, list):
+            return [
+                part.strip() if isinstance(part, str) else part
+                for part in value
+                if not isinstance(part, str) or part.strip()
+            ]
         return value
-
-    @field_validator("models_dev_url", "models_dev_mirror_url", mode="before")
-    @classmethod
-    def _blank_url_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
-
-    @property
-    def bearer(self) -> str | None:
-        return self.api_key
 
     @property
     def auth_required(self) -> bool:

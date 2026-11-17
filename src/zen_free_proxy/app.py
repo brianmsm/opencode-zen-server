@@ -1,391 +1,460 @@
-"""OpenAI-compatible HTTP surface in front of the free models on OpenCode Zen."""
+"""Authenticated OpenAI/SystemOne surface over private native OpenCode backends."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import hmac
+import json
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Any
 
-import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import bridge
-from .catalog import OPENAI_FORMATS, CatalogEntry, UpstreamFormat, normalize_model_id
+from .catalog import CatalogEntry, normalize_model_id
+from .chat import BunChatBridge, ChatTurn
 from .config import Settings, get_settings
-from .sse import openai_error
-from .upstream import ZenClient, ZenError, is_wrong_route
+from .native import NativeError, decode_json
+from .sse import SSE_DONE, openai_error, sse_json
+from .upstream import OpenCodeClient
 
 log = logging.getLogger("zen_free_proxy")
-
 TITLE = "Zen Free Proxy"
-
-#: Importable factory for `uvicorn --factory` (used by the CLI under --reload).
 APP_FACTORY = "zen_free_proxy.app:create_app"
 
 
-def create_app(settings: Settings | None = None, client: ZenClient | None = None) -> FastAPI:
+class _AdmissionMiddleware:
+    def __init__(self, app: ASGIApp, keys: list[str], limit: int, timeout: float) -> None:
+        self.app = app
+        self.keys = [key.encode("utf-8") for key in keys]
+        self.slots = asyncio.Semaphore(limit)
+        self.timeout = timeout
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        authorization = Request(scope).headers.get("authorization", "")
+        presented = authorization.removeprefix("Bearer ").encode("utf-8")
+        if not authorization.startswith("Bearer ") or not any(
+            hmac.compare_digest(presented, key) for key in self.keys
+        ):
+            await JSONResponse(
+                status_code=401,
+                content=openai_error(
+                    "unknown client api key", type_="authentication_error", code="invalid_api_key"
+                ),
+            )(scope, receive, send)
+            return
+        if self.slots.locked():
+            await JSONResponse(
+                status_code=503,
+                content=openai_error("proxy concurrency limit reached", code="server_busy"),
+                headers={"retry-after": "1"},
+            )(scope, receive, send)
+            return
+        await self.slots.acquire()
+        scope.setdefault("state", {})["client_scope"] = hashlib.sha256(presented).hexdigest()
+        started = False
+        streaming = False
+
+        async def tracked_send(message):
+            nonlocal started, streaming
+            if message["type"] == "http.response.start":
+                started = True
+                streaming = any(
+                    key.lower() == b"content-type" and b"text/event-stream" in value
+                    for key, value in message.get("headers", [])
+                )
+            await send(message)
+
+        try:
+            async with asyncio.timeout(self.timeout):
+                await self.app(scope, receive, tracked_send)
+        except TimeoutError:
+            turn = scope.get("state", {}).get("chat_turn")
+            if turn is not None:
+                await turn.abort()
+            error = openai_error("proxy request deadline exceeded", type_="upstream_error")
+            if not started:
+                await JSONResponse(status_code=504, content=error)(scope, receive, send)
+            else:
+                body = sse_json(error).encode() if streaming else b""
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+        except BaseException:
+            turn = scope.get("state", {}).get("chat_turn")
+            if turn is not None:
+                await turn.abort()
+            raise
+        finally:
+            try:
+                turn = scope.get("state", {}).get("chat_turn")
+                if turn is not None:
+                    await turn.aclose()
+            finally:
+                self.slots.release()
+
+
+def create_app(
+    settings: Settings | None = None,
+    client: OpenCodeClient | None = None,
+    chat: BunChatBridge | None = None,
+) -> FastAPI:
     settings = settings or get_settings()
-    zen = client or ZenClient(
-        settings.zen_base_url,
-        settings.api_key,
-        timeout=settings.request_timeout,
-        connect_timeout=settings.connect_timeout,
-        max_retries=settings.max_retries,
-        opencode_client="cli" if settings.zen_client_headers else None,
-        models_dev_url=settings.models_dev_url,
-        models_dev_mirror_url=settings.models_dev_mirror_url,
-    )
+    if not settings.auth_required:
+        raise ValueError("configure at least one non-empty allowed client key")
+    native = client or OpenCodeClient(settings)
+    relay = chat or BunChatBridge(settings, native)
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        log.info(
-            "zen-free-proxy on %s:%d -> %s (key=%s, client auth=%s, zen client headers=%s, catalog=%s)",
-            settings.host,
-            settings.port,
-            settings.zen_base_url,
-            "yes" if settings.api_key else "anonymous",
-            "on" if settings.auth_required else "off",
-            "on" if settings.zen_client_headers else "off",
-            ", ".join(settings.catalog_sources()) or "off",
-        )
-        await zen.refresh_catalog(settings.catalog_ttl)
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        log.info("native OpenCode bridge on %s:%d (client auth required)", settings.host, settings.port)
         try:
+            await native.refresh_catalog(settings.catalog_ttl)
             yield
         finally:
-            await zen.aclose()
+            try:
+                await relay.aclose()
+            finally:
+                await native.aclose()
 
-    app = FastAPI(title=TITLE, version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title=TITLE, version="0.1.2", lifespan=lifespan)
     app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        _AdmissionMiddleware,
+        keys=settings.allowed_client_keys,
+        limit=settings.max_concurrent_requests,
+        timeout=settings.request_timeout,
     )
     app.state.settings = settings
-    app.state.zen = zen
+    app.state.native = native
+    app.state.chat = relay
+
+    @app.exception_handler(NativeError)
+    async def native_failure(_: Request, exc: NativeError) -> JSONResponse:
+        return _error_response(exc)
 
     @app.exception_handler(_BadRequest)
-    async def _bad_request_handler(_: Request, exc: _BadRequest) -> JSONResponse:
+    async def bad_request(_: Request, exc: _BadRequest) -> JSONResponse:
         return JSONResponse(status_code=400, content=openai_error(str(exc)))
 
-    # ---------------------------------------------------------------- middleware
+    @app.exception_handler(_PayloadTooLarge)
+    async def payload_limit(_: Request, exc: _PayloadTooLarge) -> JSONResponse:
+        return JSONResponse(status_code=413, content=openai_error("request body exceeds configured limit"))
 
-    @app.middleware("http")
-    async def open_auth_and_touch_catalog(request: Request, call_next):
-        # Deliberately permissive: the client's Authorization header is never read.
-        # Set ZEN_PROXY_ALLOWED_CLIENT_KEYS to require one of your own keys instead.
-        if settings.auth_required:
-            presented = (request.headers.get("authorization") or "").removeprefix("Bearer ").strip()
-            if presented not in settings.allowed_client_keys:
-                return JSONResponse(
-                    status_code=401,
-                    content=openai_error(
-                        "unknown client api key", type_="authentication_error", code="invalid_api_key"
-                    ),
-                )
-
-        if request.url.path.endswith(("/chat/completions", "/responses", "/systemone")):
-            await zen.refresh_catalog(settings.catalog_ttl)
-        return await call_next(request)
-
-    # ------------------------------------------------------------------- routes
+    @app.exception_handler(ValueError)
+    async def invalid_payload(_: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse(status_code=400, content=openai_error(str(exc)))
 
     @app.get("/")
     async def root() -> dict[str, Any]:
         return {
             "service": TITLE,
-            "upstream": settings.zen_base_url,
-            "authenticated_upstream": bool(settings.api_key),
-            "client_auth_required": settings.auth_required,
+            "transport": "native-opencode",
+            "upstream_credential_configured": bool(settings.api_key or settings.opencode_data_home),
+            "client_auth_required": True,
             "endpoints": ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/systemone", "/healthz"],
-            "free_models": zen.catalog.ids(),
+            "free_models": native.catalog.ids(),
         }
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
-        upstream_ok, detail = await _probe_upstream(zen)
+        try:
+            info = await native.server.get_json("/api/info")
+        except NativeError:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "degraded", "detail": "OpenCode unavailable"},
+            )
         return JSONResponse(
-            status_code=200 if upstream_ok else 503,
             content={
-                "status": "ok" if upstream_ok else "degraded",
-                "upstream": settings.zen_base_url,
-                "upstream_reachable": upstream_ok,
-                "detail": detail,
-                "free_models": len(zen.catalog),
-            },
+                "status": "ok",
+                "opencode_version": info.get("version"),
+                "free_models": len(native.catalog),
+            }
         )
 
     @app.get("/v1/models")
     async def list_models() -> dict[str, Any]:
-        return {
-            "object": "list",
-            "data": [entry.to_openai() for entry in sorted(zen.catalog, key=lambda e: e.id)],
-        }
+        await native.refresh_catalog(settings.catalog_ttl)
+        return {"object": "list", "data": [entry.to_openai() for entry in native.catalog]}
 
     @app.get("/v1/models/{model_id:path}")
-    async def retrieve_model(model_id: str) -> Response:
-        entry = _lookup(zen, model_id)
-        if entry is None:
-            return _model_error(model_id, zen)
-        return JSONResponse(entry.to_openai())
+    async def retrieve_model(model_id: str) -> JSONResponse:
+        await native.refresh_catalog(settings.catalog_ttl)
+        return JSONResponse(_model(native, model_id).to_openai())
+
+    async def chat_response(request: Request, *, responses: bool = False) -> Response:
+        original = await _json_body(request)
+
+        async def prepare() -> Response:
+            await native.refresh_catalog(settings.catalog_ttl)
+            body = bridge.responses_request_to_chat(original) if responses else original
+            entry = _model(native, body.get("model"))
+            if entry.kind != "chat":
+                raise _BadRequest(f"{entry.id} is a decision model; call POST /v1/systemone")
+            body["model"] = entry.id
+            turn = await relay.open(body, request.state.client_scope)
+            request.state.chat_turn = turn
+            if body.get("stream", False):
+                return await _stream_response(
+                    turn, settings.max_response_bytes, original if responses else None
+                )
+            try:
+                completion = await bridge.collect_chat(_bounded_chunks(turn, settings.max_response_bytes))
+                payload = (
+                    bridge.chat_completion_to_response(completion, original) if responses else completion
+                )
+                return _limited_json(payload, settings.max_response_bytes)
+            except BaseException:
+                await turn.abort()
+                raise
+            finally:
+                await turn.aclose()
+
+        async def disconnected() -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                await asyncio.sleep(0)
+
+        # The body is consumed; relinquish receive before StreamingResponse owns it.
+        operation = asyncio.create_task(prepare())
+        monitor = asyncio.create_task(disconnected())
+        try:
+            done, _ = await asyncio.wait({operation, monitor}, return_when=asyncio.FIRST_COMPLETED)
+            if operation in done:
+                return operation.result()
+            raise asyncio.CancelledError()
+        finally:
+            monitor.cancel()
+            if not operation.done():
+                operation.cancel()
+            await asyncio.gather(operation, monitor, return_exceptions=True)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
-        body = await _json_body(request)
-        entry = _lookup(zen, body.get("model"))
-        if entry is None:
-            return JSONResponse(
-                status_code=404,
-                content=openai_error(_model_message(zen, body.get("model")), code="model_not_found"),
-            )
-
-        if entry.upstream not in OPENAI_FORMATS:
-            return JSONResponse(status_code=400, content=openai_error(_route_hint(entry)))
-
-        want_stream = bool(body.get("stream"))
-        body["model"] = entry.id
-        body.pop("stream_options", None)
-
-        return await _chat_via_zen(zen, entry, body, want_stream)
+        return await chat_response(request)
 
     @app.post("/v1/responses")
     async def responses(request: Request) -> Response:
-        body = await _json_body(request)
-        entry = _lookup(zen, body.get("model"))
-        if entry is None:
-            return JSONResponse(
-                status_code=404,
-                content=openai_error(_model_message(zen, body.get("model")), code="model_not_found"),
-            )
-        if entry.upstream is not UpstreamFormat.RESPONSES:
-            return JSONResponse(
-                status_code=400,
-                content=openai_error(_route_hint(entry), code="unsupported_route"),
-            )
-
-        body["model"] = entry.id
-        want_stream = bool(body.get("stream"))
-        try:
-            upstream = await zen.post(entry.upstream.value, body, stream=want_stream)
-        except ZenError as exc:
-            return _zen_error_response(exc)
-        return _passthrough_response(upstream)
+        return await chat_response(request, responses=True)
 
     @app.post("/v1/systemone")
-    async def systemone(request: Request) -> Response:
+    async def systemone(request: Request) -> JSONResponse:
         body = await _json_body(request)
-        entry = _lookup(zen, body.get("model"))
-        if entry is None:
-            return JSONResponse(
-                status_code=404,
-                content=openai_error(_model_message(zen, body.get("model")), code="model_not_found"),
-            )
-        if entry.upstream is not UpstreamFormat.SYSTEMONE:
-            return JSONResponse(
-                status_code=404,
-                content=openai_error(_route_hint(entry), code="model_not_found"),
-            )
+        await native.refresh_catalog(settings.catalog_ttl)
+        entry = _model(native, body.get("model"))
+        if entry.kind != "decision":
+            raise _BadRequest(f"{entry.id} is a chat model; call POST /v1/chat/completions")
         body["model"] = entry.id
-        try:
-            upstream = await zen.post(entry.upstream.value, body)
-        except ZenError as exc:
-            return _zen_error_response(exc)
-        return _passthrough_response(upstream)
+        return _limited_json(await native.systemone(body), settings.max_response_bytes)
 
     return app
 
 
-# --------------------------------------------------------------------- handlers
+def _limited_json(payload: dict[str, Any], limit: int) -> JSONResponse:
+    try:
+        response = JSONResponse(payload)
+    except (TypeError, ValueError):
+        raise NativeError(502, openai_error("invalid OpenCode output", type_="upstream_error")) from None
+    if len(response.body) > limit:
+        raise NativeError(502, openai_error("response exceeds configured byte limit", type_="upstream_error"))
+    return response
 
 
-async def _chat_via_zen(
-    zen: ZenClient, entry: CatalogEntry, body: dict[str, Any], want_stream: bool
-) -> Response:
-    """Send a chat request on the route the catalog names, and correct it if wrong.
+async def _bounded_chunks(turn: ChatTurn, limit: int) -> AsyncIterator[dict[str, Any]]:
+    size = 0
+    async with aclosing(turn.events()) as events:
+        async for chunk in events:
+            try:
+                size += len(json.dumps(chunk, allow_nan=False).encode("utf-8"))
+            except (TypeError, ValueError):
+                raise NativeError(
+                    502, openai_error("invalid OpenCode output", type_="upstream_error")
+                ) from None
+            if size > limit:
+                raise NativeError(
+                    502, openai_error("response exceeds configured byte limit", type_="upstream_error")
+                )
+            yield chunk
 
-    The route comes from models.dev, not from a table here, so it can be stale the
-    moment Zen moves a model. When the gateway says the model is not on that route,
-    the other OpenAI-shaped route is tried and the winner is remembered in the
-    catalog, so a wrong guess costs one extra request once instead of a patch.
-    """
-    order = [entry.upstream, *(fmt for fmt in OPENAI_FORMATS if fmt is not entry.upstream)]
-    for index, fmt in enumerate(order):
-        last = index == len(order) - 1
+
+class _ChatStreamingResponse(StreamingResponse):
+    def __init__(self, content, *, source, turn, **kwargs):
+        super().__init__(content, **kwargs)
+        self.source = source
+        self.turn = turn
+
+    async def __call__(self, scope, receive, send):
         try:
-            upstream = await zen.post(fmt.value, _upstream_body(fmt, body, want_stream), stream=want_stream)
-        except ZenError as exc:
-            if not last and _other_route_may_work(zen, entry, exc):
-                log.info("zen will not serve %s on %s, trying the other route", entry.id, fmt.value)
-                continue
-            return _zen_error_response(exc)
-        if index:
-            log.info("zen serves %s on %s, correcting the catalog", entry.id, fmt.value)
-            zen.catalog.remember_route(entry.id, fmt)
-        if fmt is UpstreamFormat.RESPONSES:
-            return _responses_as_chat(upstream, entry.id, want_stream)
-        return _passthrough_response(upstream)
-    raise AssertionError("unreachable")  # pragma: no cover - the last format always returns
+            await super().__call__(scope, receive, send)
+        finally:
+            # Header delivery can fail before the response iterator is ever started.
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                try:
+                    await self.source.aclose()
+                finally:
+                    await self.turn.aclose()
 
 
-def _other_route_may_work(zen: ZenClient, entry: CatalogEntry, exc: ZenError) -> bool:
-    """Whether a failed route is worth one try on the other one.
+async def _stream_response(turn: ChatTurn, limit: int, responses: dict[str, Any] | None) -> StreamingResponse:
+    source = _bounded_chunks(turn, limit)
+    pending = []
+    probe = bridge.ChatAccumulator()
+    try:
+        while True:
+            chunk = await anext(source)
+            probe.add(chunk)
+            pending.append(chunk)
+            if any(
+                choice.get("finish_reason") is not None
+                or any(
+                    choice["delta"].get(key)
+                    for key in ("content", "reasoning_content", "refusal", "tool_calls")
+                )
+                for choice in chunk["choices"]
+            ):
+                break
+    except StopAsyncIteration:
+        await source.aclose()
+        await turn.abort()
+        raise NativeError(502, openai_error("OpenCode stream ended before completion")) from None
+    except BaseException:
+        await source.aclose()
+        await turn.abort()
+        raise
 
-    Zen names the format it wanted when it refuses a route outright, which is
-    always worth trying. Some models it accepts and then fails on with a 5xx, and
-    that only counts when the route was a name-based guess in the first place: a 5xx
-    on a route a source told us about is a real failure, and the retry has already
-    happened inside the upstream client.
-    """
-    if is_wrong_route(exc):
-        return True
-    return exc.status >= 500 and zen.catalog.route_is_guessed(entry.id)
+    async def prepared() -> AsyncIterator[dict[str, Any]]:
+        try:
+            for chunk in pending:
+                yield chunk
+            async for chunk in source:
+                yield chunk
+        finally:
+            await source.aclose()
 
+    async def stream() -> AsyncIterator[str]:
+        chunks = prepared()
+        size = 0
 
-def _upstream_body(fmt: UpstreamFormat, body: dict[str, Any], want_stream: bool) -> dict[str, Any]:
-    if fmt is UpstreamFormat.RESPONSES:
-        return bridge.chat_request_to_responses(body)
-    if want_stream:
-        # Zen only emits a usage block when asked; ask, so downstream cost meters work.
-        return {**body, "stream_options": {"include_usage": True}}
-    return body
+        def bounded_frame(frame: str) -> str:
+            nonlocal size
+            size += len(frame.encode("utf-8"))
+            if size > limit:
+                raise NativeError(
+                    502, openai_error("response exceeds configured byte limit", type_="upstream_error")
+                )
+            return frame
 
+        try:
+            if responses is not None:
+                async with aclosing(bridge.chat_sse_to_responses(chunks, responses)) as frames:
+                    async for frame in frames:
+                        yield bounded_frame(frame)
+            else:
+                accumulator = bridge.ChatAccumulator()
+                async with aclosing(chunks):
+                    async for chunk in chunks:
+                        accumulator.add(chunk)
+                        yield bounded_frame(sse_json(chunk))
+                accumulator.completion()
+                yield bounded_frame(SSE_DONE)
+        except NativeError as exc:
+            await turn.abort()
+            error = _error_payload(exc)
+            if responses is not None:
+                yield sse_json({"type": "error", **error["error"]}, event="error")
+            else:
+                yield sse_json(error)
+        except (ValueError, TypeError):
+            await turn.abort()
+            error = openai_error("invalid or interrupted OpenCode output", type_="upstream_error")
+            if responses is not None:
+                yield sse_json({"type": "error", **error["error"]}, event="error")
+            else:
+                yield sse_json(error)
+        except BaseException:
+            await turn.abort()
+            raise
+        finally:
+            await turn.aclose()
 
-def _responses_as_chat(upstream: httpx.Response, model: str, want_stream: bool) -> Response:
-    """Serve a Responses-API model to a chat.completions client."""
-    if not want_stream:
-        payload = upstream.json()
-        if payload.get("error"):
-            return _zen_error_response(ZenError(upstream.status_code, payload))
-        return JSONResponse(bridge.responses_to_chat_completion(payload, model))
-
-    return StreamingResponse(
-        bridge.responses_sse_to_chat_sse(upstream.aiter_bytes(), model),
+    return _ChatStreamingResponse(
+        stream(),
+        source=source,
+        turn=turn,
         media_type="text/event-stream",
         headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
     )
 
 
-def _passthrough_response(upstream: httpx.Response) -> Response:
-    request = upstream.request
-    if "text/event-stream" not in upstream.headers.get("content-type", "").lower():
-
-        async def single() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in upstream.aiter_bytes():
-                    yield chunk
-            finally:
-                await upstream.aclose()
-
-        return StreamingResponse(
-            single(),
-            status_code=upstream.status_code,
-            media_type="application/json",
-            headers={"cache-control": "no-cache"},
-        )
-
-    async def stream() -> AsyncIterator[bytes]:
-        try:
-            async for chunk in upstream.aiter_bytes():
-                yield chunk
-        except Exception as exc:
-            log.info("stream aborted: %s", exc)
-        finally:
-            await upstream.aclose()
-
-    headers = {"cache-control": "no-cache", "x-accel-buffering": "no", "x-upstream-url": str(request.url)}
-    return StreamingResponse(
-        stream(),
-        status_code=upstream.status_code,
-        media_type="text/event-stream",
-        headers=headers,
-    )
-
-
-async def _probe_upstream(zen: ZenClient) -> tuple[bool, str | None]:
-    try:
-        payload = await zen.get_json("/models")
-    except Exception as exc:
-        return False, str(exc)
-    total = len(payload.get("data") or []) if isinstance(payload, dict) else 0
-    return True, f"{total} models upstream"
-
-
-# ----------------------------------------------------------------------- helpers
-
-
-def _lookup(zen: ZenClient, model_id: Any) -> CatalogEntry | None:
-    if not isinstance(model_id, str) or not model_id.strip():
-        return None
-    return zen.catalog.get(normalize_model_id(model_id))
-
-
-def _route_hint(entry: CatalogEntry) -> str:
-    route = f"/v1/{entry.upstream.value}"
-    return f"{entry.id} is served by zen on {route}, call POST {route} instead"
-
-
-def _model_message(zen: ZenClient, model_id: Any) -> str:
-    if not model_id:
-        return "'model' is required"
-    name = normalize_model_id(str(model_id))
-    served = ", ".join(zen.catalog.ids())
-    if zen.catalog.is_paid(name):
-        return f"{name} is a paid Zen model; this proxy only serves free models: {served}"
-    if zen.catalog.is_blocked(name):
-        return f"{name} exists on Zen but is not priced as free; this proxy only serves free models: {served}"
-    return f"unknown model {name}; this proxy only serves free models: {served}"
-
-
-def _model_error(model_id: Any, zen: ZenClient) -> Response:
-    return JSONResponse(
-        status_code=404, content=openai_error(_model_message(zen, model_id), code="model_not_found")
-    )
-
-
-_FREE_TIER_HINT = (
-    "Zen only serves its free tier to requests that carry an account API key. The "
-    "official OpenCode client headers are already replayed by this proxy (see "
-    "ZEN_PROXY_ZEN_CLIENT_HEADERS) and do not lift this on their own, so the fix is "
-    "a key: set ZEN_API_KEY from https://opencode.ai/auth and restart."
-)
-
-
-def _zen_error_response(exc: ZenError) -> Response:
-    status = exc.status
+def _error_payload(exc: NativeError) -> dict[str, Any]:
     payload = exc.payload if isinstance(exc.payload, dict) else {}
     error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
-    message = error.get("message") or error.get("detail") or "upstream error"
-    err_type = error.get("type") or "upstream_error"
     code = error.get("code")
-    headers: dict[str, str] | None = None
+    if code is None and error.get("_tag") == "ProviderRequestError":
+        reason = error.get("reason")
+        if reason in (
+            "authentication",
+            "rate_limit",
+            "content_filter",
+            "invalid_request",
+            "overloaded",
+            "provider",
+        ):
+            code = reason
+    return openai_error(
+        str(error.get("message") or "OpenCode request failed"),
+        type_=str(error.get("type") or error.get("_tag") or "upstream_error"),
+        code=code,
+    )
 
-    if err_type == "FreeTierError" or "free tier" in str(message).lower():
-        message = f"{message}. {_FREE_TIER_HINT}"
-        status = 403
-        err_type = "free_tier_restricted"
-    elif status == 429:
-        headers = {"retry-after": str(int(payload.get("retry_after") or 1))}
 
+def _error_response(exc: NativeError) -> JSONResponse:
+    headers = {"retry-after": exc.retry_after} if exc.status == 429 and exc.retry_after else None
     return JSONResponse(
-        status_code=status if 400 <= status < 600 else 502,
-        content=openai_error(message, type_=err_type, code=code),
+        status_code=exc.status if 400 <= exc.status < 600 else 502,
+        content=_error_payload(exc),
         headers=headers,
     )
+
+
+def _model(native: OpenCodeClient, model_id: Any) -> CatalogEntry:
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise _BadRequest("'model' must be a non-empty string")
+    name = normalize_model_id(model_id)
+    entry = native.catalog.get(name)
+    if entry is None:
+        detail = "is not explicitly priced free" if native.catalog.is_blocked(name) else "is unavailable"
+        raise NativeError(404, openai_error(f"{name} {detail}", code="model_not_found"))
+    return entry
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > request.app.state.settings.max_request_bytes:
+            raise _PayloadTooLarge
+        raw.extend(chunk)
     try:
-        body = await request.json()
-    except Exception as exc:
-        raise _BadRequest(f"invalid JSON body: {exc}") from exc
+        body = decode_json(raw)
+    except ValueError as exc:
+        raise _BadRequest("invalid JSON body") from exc
     if not isinstance(body, dict):
         raise _BadRequest("request body must be a JSON object")
+    if "stream" in body and not isinstance(body["stream"], bool):
+        raise _BadRequest("'stream' must be a boolean")
     return body
 
 
 class _BadRequest(Exception):
-    """Raised for a body we cannot even parse, so the client gets a 400 not a 500."""
+    """Invalid caller input, before model generation."""
+
+
+class _PayloadTooLarge(Exception):
+    """The caller exceeded the request-body budget."""

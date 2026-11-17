@@ -1,13 +1,13 @@
 [project]
 name = "zen-free-proxy"
-version = "0.1.1"
-description = "OpenAI-compatible reverse proxy for the free models on OpenCode Zen, with a self-updating model catalog"
+version = "0.1.2"
+description = "OpenAI-compatible free OpenCode chat bridge with native catalog and typed decisions"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 authors = [{ name = "nennneko5787" }]
-keywords = ["opencode", "zen", "proxy", "openai", "llm", "free-models", "models-dev"]
+keywords = ["opencode", "zen", "proxy", "openai", "llm", "free-models"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -24,14 +24,16 @@ classifiers = [
 dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
-    "pydantic-settings>=2.6",
+    "jsonschema>=4.23",
+    "pydantic-settings>=2.15",
+    "referencing>=0.35",
     "uvicorn[standard]>=0.32",
 ]
 
 [project.urls]
-Homepage = "https://github.com/nennneko5787/opencode-zen-server"
-Repository = "https://github.com/nennneko5787/opencode-zen-server"
-Issues = "https://github.com/nennneko5787/opencode-zen-server/issues"
+Homepage = "https://github.com/brianmsm/opencode-zen-server"
+Repository = "https://github.com/brianmsm/opencode-zen-server"
+Issues = "https://github.com/brianmsm/opencode-zen-server/issues"
 
 [project.scripts]
 zen-free-proxy = "zen_free_proxy.__main__:main"
@@ -48,8 +50,8 @@ requires = ["uv_build>=0.11.16,<0.12.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# Ship the Japanese README inside the source distribution too.
-source-include = ["README-ja.md"]
+# Include operator docs and provenance notices in source distributions.
+source-include = ["README-ja.md", "THIRD_PARTY_NOTICES", "src/zen_free_proxy/chat_worker.mjs", "src/zen_free_proxy/framing/**"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

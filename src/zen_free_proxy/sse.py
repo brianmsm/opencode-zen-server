@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -20,20 +21,35 @@ async def iter_sse_data(source: AsyncIterator[bytes]) -> AsyncIterator[str | Non
     Yields ``None`` for frames without a data line (comments, bare ``event:`` lines)
     so callers can tell them apart from the ``[DONE]`` sentinel.
     """
-    buffer = ""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    line = ""
+    lines: list[str] = []
+    after_cr = False
     async for raw in source:
-        buffer += raw.decode("utf-8", errors="replace")
-        while "\n\n" in buffer:
-            frame, buffer = buffer.split("\n\n", 1)
-            yield _frame_data(frame)
-    if buffer.strip():
-        tail = _frame_data(buffer)
-        if tail is not None:
-            yield tail
+        for char in decoder.decode(raw):
+            if after_cr and char == "\n":
+                after_cr = False
+                continue
+            after_cr = char == "\r"
+            if char in "\r\n":
+                if line:
+                    lines.append(line)
+                    line = ""
+                else:
+                    yield _frame_data("\n".join(lines))
+                    lines.clear()
+            else:
+                line += char
+    decoder.decode(b"", final=True)
+    # An unterminated frame is not dispatched by SSE, even at EOF.
 
 
 def _frame_data(frame: str) -> str | None:
-    lines = [line[len("data:") :].lstrip() for line in frame.split("\n") if line.startswith("data:")]
+    lines = []
+    for line in frame.split("\n"):
+        if line == "data" or line.startswith("data:"):
+            value = line[5:]
+            lines.append(value[1:] if value.startswith(" ") else value)
     return "\n".join(lines) if lines else None
 
 

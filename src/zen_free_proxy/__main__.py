@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 from collections.abc import Sequence
@@ -16,10 +17,13 @@ from .config import Settings, get_settings
 ENV_NAMES = {
     "host": "ZEN_PROXY_HOST",
     "port": "ZEN_PROXY_PORT",
-    "zen_base_url": "ZEN_PROXY_ZEN_BASE_URL",
+    "opencode_binary": "ZEN_PROXY_OPENCODE_BINARY",
+    "bun_binary": "ZEN_PROXY_BUN_BINARY",
+    "opencode_data_home": "ZEN_PROXY_OPENCODE_DATA_HOME",
     "log_level": "ZEN_PROXY_LOG_LEVEL",
     "api_key": "ZEN_API_KEY",
     "allowed_client_keys": "ZEN_PROXY_ALLOWED_CLIENT_KEYS",
+    "use_keyring": "ZEN_PROXY_USE_KEYRING",
 }
 
 
@@ -29,24 +33,46 @@ def build_parser() -> argparse.ArgumentParser:
         description="OpenAI-compatible proxy for the free models on OpenCode Zen.",
         epilog="Command line options win over environment variables and .env.",
     )
-    parser.add_argument("--host", metavar="ADDR", help="bind address (default: 0.0.0.0)")
+    parser.add_argument("--host", metavar="ADDR", help="bind address (default: 127.0.0.1)")
     parser.add_argument("--port", metavar="PORT", type=int, help="bind port (default: 8787)")
     parser.add_argument(
         "--api-key",
         metavar="KEY",
-        help="Zen key sent upstream. Visible in the process list, prefer ZEN_API_KEY.",
+        help="account key passed privately to OpenCode. Visible in argv; prefer --keyring.",
     )
     parser.add_argument(
-        "--base-url",
-        metavar="URL",
-        dest="zen_base_url",
-        help="Zen base URL (default: https://opencode.ai/zen/v1)",
+        "--opencode-binary",
+        metavar="PATH",
+        help="OpenCode executable (default: opencode)",
+    )
+    parser.add_argument(
+        "--bun-binary",
+        metavar="PATH",
+        help="compiled Bun executable for isolated generic chat (default: bun)",
+    )
+    parser.add_argument(
+        "--opencode-data-home",
+        metavar="PATH",
+        help=(
+            "share an existing native OAuth data home (XDG parent containing opencode/); "
+            "OpenCode refreshes OAuth and writes sessions there; no API key is sent to the backend."
+        ),
     )
     parser.add_argument(
         "--allowed-client-keys",
-        metavar="KEY[,KEY...]",
+        metavar="CSV_OR_JSON",
         dest="allowed_client_keys",
-        help="require one of these client keys. Pass an empty string to stay open.",
+        help="required client keys as CSV or JSON; empty keys are ignored.",
+    )
+    parser.add_argument(
+        "--keyring",
+        dest="use_keyring",
+        action="store_true",
+        default=None,
+        help=(
+            "read account and local client credentials from the desktop keyring (authoritative); "
+            "with --opencode-data-home, read only the client credential."
+        ),
     )
     parser.add_argument(
         "--log-level",
@@ -64,8 +90,11 @@ def overrides_from(args: argparse.Namespace) -> dict[str, Any]:
         "host": args.host,
         "port": args.port,
         "api_key": args.api_key,
-        "zen_base_url": args.zen_base_url,
+        "opencode_binary": args.opencode_binary,
+        "bun_binary": args.bun_binary,
+        "opencode_data_home": args.opencode_data_home,
         "log_level": args.log_level,
+        "use_keyring": args.use_keyring,
     }
     if args.allowed_client_keys is not None:
         overrides["allowed_client_keys"] = args.allowed_client_keys
@@ -73,9 +102,22 @@ def overrides_from(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    credential_override = args.api_key is not None or args.allowed_client_keys is not None
+    if args.use_keyring and credential_override:
+        parser.error("--keyring cannot be combined with --api-key or --allowed-client-keys")
     overrides = overrides_from(args)
+    if args.api_key is not None:
+        # Inspect the selected auth source without touching the keyring.
+        auth_source = Settings(
+            **(overrides | {"use_keyring": False, "api_key": None, "allowed_client_keys": []})
+        )
+        if auth_source.opencode_data_home is not None:
+            parser.error("--api-key cannot be combined with an OpenCode OAuth data home")
     settings = Settings(**overrides) if overrides else get_settings()
+    if settings.use_keyring and credential_override:
+        parser.error("keyring mode cannot be combined with --api-key or --allowed-client-keys")
 
     logging.basicConfig(
         level=settings.log_level.upper(),
@@ -86,7 +128,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.reload:
         # uvicorn re-imports the app in a subprocess under --reload, so an app object
         # cannot carry the overrides across. Pass them through the environment instead.
-        os.environ.update(_env_for(overrides))
+        handoff = {
+            key: getattr(settings, key)
+            for key in overrides
+            if not settings.use_keyring or key not in ("api_key", "allowed_client_keys")
+        }
+        if settings.use_keyring:
+            handoff["use_keyring"] = True
+        os.environ.update(_env_for(handoff))
         uvicorn.run(
             APP_FACTORY,
             factory=True,
@@ -109,8 +158,10 @@ def main(argv: Sequence[str] | None = None) -> None:
 def _env_for(overrides: dict[str, Any]) -> dict[str, str]:
     env = {}
     for key, value in overrides.items():
-        if key in ENV_NAMES and value is not None:
-            env[ENV_NAMES[key]] = str(value)
+        if key in ENV_NAMES:
+            env[ENV_NAMES[key]] = (
+                json.dumps(value) if isinstance(value, list) else "" if value is None else str(value)
+            )
     return env
 
 

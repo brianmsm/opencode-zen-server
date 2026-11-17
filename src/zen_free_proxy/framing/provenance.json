@@ -1,0 +1,24 @@
+{
+  "native_version": "2.2.5",
+  "user_agent": "opencode/latest/2.2.5/cli",
+  "capture": "Isolated loopback fake-provider SDK request; no personal credentials or user data",
+  "native_registry_removals_before_snapshot": [
+    "opencode_worktree_remove"
+  ],
+  "tool_definitions_filtered": false,
+  "tool_names": [
+    "edit",
+    "glob",
+    "grep",
+    "read",
+    "shell",
+    "write"
+  ],
+  "source_contract_commit": "9bbb8ce18c80f099e0e448775f59d965ead40a21",
+  "sha256": {
+    "native-preamble.txt": "22666551d3ab9f57741b83b93ec91f453f47927807b290f6d4b0611c4b88ee4f",
+    "native-tools.json": "bbbab4901181913bf1c331f382d37e81ca69a502b3cd6334f9c22051b57d2269"
+  },
+  "limitations": "Pinned isolated SDK 2.2.5 request-framing capture only. This does not establish hosted model access, quota, tool-choice reliability or Jev availability. Native compatibility definitions are framing only and are never caller-executable. Bounded hosted evidence, supported API families and per-model limitations are documented separately in the READMEs.",
+  "license_notice": "See THIRD_PARTY_NOTICES for OpenCode and MIT 12errh attribution."
+}
