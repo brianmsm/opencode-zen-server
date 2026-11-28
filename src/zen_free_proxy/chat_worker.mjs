@@ -158,8 +158,11 @@ async function* chunks(response, state, maximum, signal) {
     }
     check(object(chunk) && typeof chunk.id === 'string' && chunk.id && typeof chunk.model === 'string' && chunk.model && Number.isInteger(chunk.created), 'Invalid upstream chunk identity');
     if (!identity) identity = { id: chunk.id, object: 'chat.completion.chunk', model: chunk.model, created: chunk.created };
-    check(chunk.id === identity.id && chunk.model === identity.model, 'Upstream chunk identity changed');
     check(Array.isArray(chunk.choices) && chunk.choices.length <= 1, 'Invalid upstream choices');
+    // opencode 2.3.x streams reasoning-model deltas and trailing usage under
+    // fresh completion ids with the same model; every chunk is re-emitted with
+    // the canonical first identity, so only the model must stay stable.
+    check(chunk.model === identity.model, 'Upstream chunk model changed');
     if (!chunk.choices.length) {
       check(chunk.usage !== undefined, 'Empty upstream choices without usage');
       yield { ...identity, choices: [], usage: chunk.usage };

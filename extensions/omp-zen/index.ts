@@ -28,8 +28,9 @@ const PYTHON = process.env.OMP_ZEN_PYTHON ?? join(REPO_ROOT, ".venv/bin/python")
 const LOG = join(REPO_ROOT, ".zen-proxy-extension.log");
 const BASE_URL = `http://127.0.0.1:${PORT}/v1`;
 
-function resolveOpenCodeBinary(): string {
-	if (process.env.OMP_ZEN_OPENCODE) return process.env.OMP_ZEN_OPENCODE;
+function resolveOpenCodeCandidates(): string[] {
+	const candidates: string[] = [];
+	if (process.env.OMP_ZEN_OPENCODE) candidates.push(process.env.OMP_ZEN_OPENCODE);
 	// mise npm layout: installs/npm-opencode-cli/<version>/node_modules/.mise/
 	//   @opencode+cli@<version>/node_modules/@opencode/cli/bin/opencode.exe
 	const base = join(process.env.HOME ?? "", ".local/share/mise/installs/npm-opencode-cli");
@@ -50,13 +51,19 @@ function resolveOpenCodeBinary(): string {
 				`@opencode+cli@${version}`,
 				"node_modules/@opencode/cli/bin/opencode.exe",
 			);
-			if (existsSync(exe)) return exe;
+			if (existsSync(exe)) candidates.push(exe);
 		}
 	} catch {
 		// no mise install: fall through to PATH
 	}
-	return "opencode";
+	candidates.push("opencode");
+	return [...new Set(candidates)];
 }
+
+// The newest native version is not always the working one: 2.4.x serves an
+// empty /api/model where 2.3.x lists the free roster. Remember whichever
+// candidate last admitted chat models and try it first.
+let knownGoodBinary = "";
 
 function resolveUpstreamKey(): string | null {
 	if (process.env.ZEN_API_KEY) return null; // already provided to the child
@@ -73,7 +80,7 @@ function resolveUpstreamKey(): string | null {
 	return null;
 }
 
-function proxyArgs(): [string, string[]] {
+function proxyArgs(binary: string): [string, string[]] {
 	const upstream = resolveUpstreamKey();
 	const env = { ...process.env, PYTHONDONTWRITEBYTECODE: "1" };
 	if (upstream) env.ZEN_API_KEY = upstream; // reused, never printed or persisted
@@ -85,7 +92,7 @@ function proxyArgs(): [string, string[]] {
 			"--port",
 			String(PORT),
 			"--opencode-binary",
-			resolveOpenCodeBinary(),
+			binary,
 			"--allowed-client-keys",
 			clientKey,
 			"--watch-stdin",
@@ -160,6 +167,28 @@ const killGroup = () => {
 };
 process.on("exit", killGroup);
 
+async function spawnAndWait(): Promise<boolean> {
+	if (!child) return false;
+	const deadline = Date.now() + 20_000;
+	while (Date.now() < deadline) {
+		if (child.exitCode !== null) {
+			// A concurrent spawner may have won the bind: adopt if it serves us.
+			if (await healthy()) {
+				adopted = true;
+				return true;
+			}
+			lastError = `proxy exited with code ${child.exitCode} (see ${LOG})`;
+			return false;
+		}
+		if (await healthy()) return true;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, 300);
+		await promise;
+	}
+	lastError = `proxy did not become healthy within 20s (see ${LOG})`;
+	return false;
+}
+
 async function startProxy(): Promise<boolean> {
 	// An adopted proxy may have died with its original parent: re-verify.
 	if (adopted) {
@@ -170,38 +199,49 @@ async function startProxy(): Promise<boolean> {
 	lastError = "";
 	if (await healthy()) {
 		// Another omp process already runs the proxy with our shared key.
+		// Trust it only if its catalog actually admits chat models; a broken
+		// native version (empty /api/model) gets a clear error, not silence.
+		const models = await fetchChatModels().catch(() => []);
+		if (models.length === 0) {
+			lastError = `the proxy already on port ${PORT} serves an empty chat catalog (restart its omp)`;
+			return false;
+		}
 		adopted = true;
 		return true;
 	}
-	child = spawn(...proxyArgs(), {
-		cwd: REPO_ROOT,
-		// stdin pipe + --watch-stdin: when omp dies (even SIGKILLed), the pipe
-		// closes and the child exits on its own. Backs up the exit hook below.
-		stdio: ["pipe", "ignore", openSync(LOG, "a", 0o600)],
-		detached: true, // own process group so exit cleanup can killpg
-	});
-	child.unref();
-	starting = (async () => {
-		const deadline = Date.now() + 20_000;
-		while (Date.now() < deadline) {
-			if (child && child.exitCode !== null) {
-				// A concurrent spawner may have won the bind: adopt if it serves us.
-				if (await healthy()) {
-					adopted = true;
-					return true;
-				}
-				lastError = `proxy exited with code ${child.exitCode} (see ${LOG})`;
-				return false;
-			}
-			if (await healthy()) return true;
-			const { promise, resolve } = Promise.withResolvers<void>();
-			setTimeout(resolve, 300);
-			await promise;
+	// Try each native binary candidate until one serves a catalog with chat
+	// models: newer versions have shipped an empty /api/model before.
+	const attempted: string[] = [];
+	if (knownGoodBinary) attempted.push(knownGoodBinary);
+	for (const candidate of [...attempted, ...resolveOpenCodeCandidates()]) {
+		if (candidate !== knownGoodBinary && attempted.includes(candidate)) continue;
+		child = spawn(...proxyArgs(candidate), {
+			cwd: REPO_ROOT,
+			// stdin pipe + --watch-stdin: when omp dies (even SIGKILLed), the pipe
+			// closes and the child exits on its own. Backs up the exit hook below.
+			stdio: ["pipe", "ignore", openSync(LOG, "a", 0o600)],
+			detached: true, // own process group so exit cleanup can killpg
+		});
+		child.unref();
+		if (!(await spawnAndWait())) {
+			killGroup();
+			child = null;
+			continue;
 		}
-		lastError = `proxy did not become healthy within 20s (see ${LOG})`;
-		return false;
-	})();
-	return starting;
+		const models = await fetchChatModels().catch(() => []);
+		if (models.length > 0) {
+			knownGoodBinary = candidate;
+			return true;
+		}
+		lastError = `${candidate} serves an empty chat catalog`;
+		killGroup();
+		child = null;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setTimeout(resolve, 500);
+		await promise;
+	}
+	lastError = `no native opencode candidate serves chat models; last: ${lastError}`;
+	return false;
 }
 
 type ModelRow = {
@@ -287,6 +327,13 @@ export default function zenExtension(pi: ExtensionAPI) {
 	// make sure the proxy is up before the first real request.
 	pi.on("session_start", async () => {
 		await ensureAndList();
+	});
+
+	// The proxy may have died after this omp started (its owning omp exited);
+	// re-ensure before each request. startProxy is a no-op when a child lives,
+	// and one local healthz probe when an adopted proxy is serving.
+	pi.on("before_provider_request", async () => {
+		await startProxy();
 	});
 
 	pi.registerCommand("zen-status", {

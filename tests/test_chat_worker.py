@@ -1056,9 +1056,69 @@ def test_timestamp_tolerance_keeps_identity_and_integer_metadata_checks(worker, 
 
     with worker(upstream) as (client, _):
         response = client.post("/chat", json=body([tool("eval")]))
-        assert response.status_code == 502
-        assert response.json()["error"]
-        assert "[DONE]" not in response.text
+        # opencode 2.3.x streams reasoning deltas and usage tails under fresh
+        # completion ids; only a model change rejects now, the id may drift.
+        if invalid == "changed_id":
+            assert response.status_code == 200
+            assert response.text.endswith("data: [DONE]\n\n")
+        else:
+            assert response.status_code == 502
+            assert response.json()["error"]
+            assert "[DONE]" not in response.text
+
+
+def test_usage_tail_with_fresh_id_passes_with_canonical_identity(worker):
+    def upstream(handler, incoming):
+        reply(
+            handler,
+            sse(
+                chunk({"content": "hola"}),
+                chunk(finish="stop"),
+                {
+                    **chunk(
+                        choices=[],
+                        created=126,
+                        usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    ),
+                    "id": "chatcmpl-different-fresh-uuid",
+                },
+            ),
+        )
+
+    with worker(upstream) as (client, _):
+        response = client.post("/chat", json=body())
+        assert response.status_code == 200
+        records = events(response)
+        assert all(record["id"] == records[0]["id"] for record in records if "id" in record)
+        usage_records = [record for record in records if record.get("usage")]
+        assert usage_records and usage_records[0]["usage"]["total_tokens"] is not None
+        assert response.text.endswith("data: [DONE]\n\n")
+
+
+def test_reasoning_delta_under_fresh_completion_id_keeps_canonical_identity(worker):
+    def upstream(handler, incoming):
+        reply(
+            handler,
+            sse(
+                chunk({"role": "assistant", "content": ""}),
+                {**chunk({"reasoning_content": "The"}, created=124), "id": "chatcmpl-fresh-uuid-phase"},
+                chunk({"content": "OK"}),
+                chunk(finish="stop"),
+            ),
+        )
+
+    with worker(upstream) as (client, _):
+        response = client.post("/chat", json=body())
+        assert response.status_code == 200
+        records = events(response)
+        assert all(record["id"] == records[0]["id"] for record in records if "id" in record)
+        reasoning = "".join(
+            record["choices"][0]["delta"].get("reasoning_content", "")
+            for record in records
+            if record.get("choices")
+        )
+        assert "The" in reasoning
+        assert response.text.endswith("data: [DONE]\n\n")
 
 
 def test_framing_preamble_resolves_per_request(worker):
