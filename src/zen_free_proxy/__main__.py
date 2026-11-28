@@ -175,6 +175,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         port=settings.port,
         log_level=settings.log_level.lower(),
     )
+    # Graceful shutdown completed: listeners closed, owned children reaped.
+    # Skip CPython finalization — the --watch-stdin daemon thread sits blocked in
+    # a native read() and finalization would abort (SIGABRT + coredump) racing
+    # its dealloc.
+    os._exit(0)
 
 
 def _env_for(overrides: dict[str, Any]) -> dict[str, str]:
