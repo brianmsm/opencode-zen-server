@@ -62,8 +62,28 @@ function resolveOpenCodeCandidates(): string[] {
 
 // The newest native version is not always the working one: 2.4.x serves an
 // empty /api/model where 2.3.x lists the free roster. Remember whichever
-// candidate last admitted chat models and try it first.
+// candidate last admitted chat models and try it first; persist it so a fresh
+// omp process does not re-pay the broken-candidate cycle on session start.
+const KNOWN_GOOD_FILE = join(
+	process.env.XDG_STATE_HOME ?? join(process.env.HOME ?? "", ".local/state"),
+	"zen-free-proxy",
+	"working-binary",
+);
 let knownGoodBinary = "";
+try {
+	const saved = readFileSync(KNOWN_GOOD_FILE, "utf8").trim();
+	if (saved && existsSync(saved)) knownGoodBinary = saved;
+} catch {
+	// not saved yet
+}
+function persistKnownGood(binary: string): void {
+	try {
+		mkdirSync(dirname(KNOWN_GOOD_FILE), { recursive: true, mode: 0o700 });
+		writeFileSync(KNOWN_GOOD_FILE, `${binary}\n`, { mode: 0o600 });
+	} catch {
+		// best-effort; the in-memory preference still holds
+	}
+}
 
 function resolveUpstreamKey(): string | null {
 	if (process.env.ZEN_API_KEY) return null; // already provided to the child
@@ -230,7 +250,10 @@ async function startProxy(): Promise<boolean> {
 		}
 		const models = await fetchChatModels().catch(() => []);
 		if (models.length > 0) {
-			knownGoodBinary = candidate;
+			if (candidate !== knownGoodBinary) {
+				knownGoodBinary = candidate;
+				persistKnownGood(candidate);
+			}
 			return true;
 		}
 		lastError = `${candidate} serves an empty chat catalog`;
@@ -324,9 +347,11 @@ export default function zenExtension(pi: ExtensionAPI) {
 	});
 
 	// A model can be selected without discovery running (e.g. --model flag):
-	// make sure the proxy is up before the first real request.
-	pi.on("session_start", async () => {
-		await ensureAndList();
+	// make sure the proxy is coming up before the first real request. The
+	// session_start handler has a 30s budget and a cold candidate cycle can
+	// exceed it, so this must not block the session.
+	pi.on("session_start", () => {
+		void ensureAndList().catch(() => {});
 	});
 
 	// The proxy may have died after this omp started (its owning omp exited);
