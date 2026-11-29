@@ -54,9 +54,9 @@ function resolveOpenCodeCandidates(): string[] {
 			if (existsSync(exe)) candidates.push(exe);
 		}
 	} catch {
-		// no mise install: fall through to PATH
+		// no mise install visible: no PATH fallback — the stock launcher has
+		// repeatedly failed native startup (503) and each doomed spawn aborts.
 	}
-	candidates.push("opencode");
 	return [...new Set(candidates)];
 }
 
@@ -70,6 +70,7 @@ const KNOWN_GOOD_FILE = join(
 	"working-binary",
 );
 let knownGoodBinary = "";
+let lastCycleFailure = 0;
 try {
 	const saved = readFileSync(KNOWN_GOOD_FILE, "utf8").trim();
 	if (saved && existsSync(saved)) knownGoodBinary = saved;
@@ -230,7 +231,10 @@ async function startProxy(): Promise<boolean> {
 		return true;
 	}
 	// Try each native binary candidate until one serves a catalog with chat
-	// models: newer versions have shipped an empty /api/model before.
+	// models: newer versions have shipped an empty /api/model before. Back off
+	// a minute after a fully failed cycle: a request-driven loop here would
+	// otherwise spawn+abort a doomed proxy per request.
+	if (Date.now() - lastCycleFailure < 60_000) return false;
 	const attempted: string[] = [];
 	if (knownGoodBinary) attempted.push(knownGoodBinary);
 	for (const candidate of [...attempted, ...resolveOpenCodeCandidates()]) {
@@ -250,6 +254,7 @@ async function startProxy(): Promise<boolean> {
 		}
 		const models = await fetchChatModels().catch(() => []);
 		if (models.length > 0) {
+			lastCycleFailure = 0;
 			if (candidate !== knownGoodBinary) {
 				knownGoodBinary = candidate;
 				persistKnownGood(candidate);
@@ -264,6 +269,7 @@ async function startProxy(): Promise<boolean> {
 		await promise;
 	}
 	lastError = `no native opencode candidate serves chat models; last: ${lastError}`;
+	lastCycleFailure = Date.now();
 	return false;
 }
 
