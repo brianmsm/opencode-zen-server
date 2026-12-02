@@ -176,6 +176,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             host=settings.host,
             port=settings.port,
             log_level=settings.log_level.lower(),
+            # A hung chat stream must not pin the listener open forever: after
+            # this grace the server stops accepting and exits (children reaped
+            # by the app shutdown), instead of a limbo that makes every other
+            # omp process spawn a doomed replacement.
+            timeout_graceful_shutdown=30,
         )
     except SystemExit as exc:
         # uvicorn exits via sys.exit on a failed bind/startup; any exception

@@ -158,7 +158,6 @@ let clientKey = loadSharedKey();
 let child: ChildProcess | null = null;
 let adopted = false;
 let lastError = "";
-let starting: Promise<boolean> | null = null;
 
 async function healthy(): Promise<boolean> {
 	try {
@@ -172,33 +171,39 @@ async function healthy(): Promise<boolean> {
 	}
 }
 
-const terminate = (signal: "SIGTERM" | "SIGKILL") => {
-	if (!child || child.exitCode !== null) return;
-	for (const pid of [-child.pid!, child.pid!]) {
-		try {
-			process.kill(pid, signal);
-		} catch {
-			// group may not exist; pid signal is the fallback
-		}
-	}
-};
 const killGroup = () => {
-	terminate("SIGTERM"); // graceful: proxy cleanup kills its native/worker children
-	setTimeout(() => terminate("SIGKILL"), 3000);
+	// Capture the pid NOW: the escalation timer must reach only the child this
+	// call decided to kill, never a replacement spawned afterwards.
+	const pid = child?.pid;
+	if (pid == null || child!.exitCode !== null) return;
+	const term = (signal: "SIGTERM" | "SIGKILL") => {
+		for (const target of [-pid, pid]) {
+			try {
+				process.kill(target, signal);
+			} catch {
+				// group may not exist; pid signal is the fallback
+			}
+		}
+	};
+	term("SIGTERM"); // graceful: proxy cleanup kills its native/worker children
+	setTimeout(() => term("SIGKILL"), 3000);
 };
 process.on("exit", killGroup);
 
 async function spawnAndWait(): Promise<boolean> {
-	if (!child) return false;
+	// A concurrent caller (zen-restart, another request's ensure) may null or
+	// replace `child` while we await: monitor the process we actually spawned.
+	const proc = child;
+	if (!proc) return false;
 	const deadline = Date.now() + 20_000;
 	while (Date.now() < deadline) {
-		if (child.exitCode !== null) {
+		if (proc.exitCode !== null) {
 			// A concurrent spawner may have won the bind: adopt if it serves us.
 			if (await healthy()) {
 				adopted = true;
 				return true;
 			}
-			lastError = `proxy exited with code ${child.exitCode} (see ${LOG})`;
+			lastError = `proxy exited with code ${proc.exitCode} (see ${LOG})`;
 			return false;
 		}
 		if (await healthy()) return true;
@@ -386,7 +391,6 @@ export default function zenExtension(pi: ExtensionAPI) {
 			killGroup();
 			child = null;
 			adopted = false;
-			starting = null;
 			const ok = await startProxy();
 			ctx.ui.notify(`zen-free: ${statusText()}`, ok ? "info" : "error");
 		},
